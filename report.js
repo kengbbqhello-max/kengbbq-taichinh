@@ -8,6 +8,7 @@ export const MUA_CATS = [...CHITIEU_CATS, NAP]; // chi phí mua hàng (biến đ
 export const VAR_CATS = CHITIEU_CATS.slice(1); // mua hàng tính vào lãi; không trừ: KHO (giá vốn đã lấy từ kiểm kho) và NAP (chỉ là chuyển tiền vào quỹ, tiêu ra mới tính)
 const ALL_EXP = [...VAR_CATS, ...OP_CATS];
 export const CATS = [...MUA_CATS, ...OP_CATS];
+export const KHOTONG = { id: 9001, name: 'Kho Tổng' }; // Kho Tổng là một chi nhánh có sẵn trong TÀI CHÍNH; giá vốn và tồn kho lấy từ trang quản trị Kho Tổng
 export const METHODS = { tienmat: 'Tiền mặt', chuyenkhoan: 'Chuyển khoản', tkchitieu: 'TK chi tiêu' };
 export const addDays = (d, n) => new Date(Date.parse(d + 'T00:00:00Z') + n * 86400e3).toISOString().slice(0, 10);
 const r0 = n => Math.round(n || 0), pct = (a, b) => (b > 0 ? Math.round(a / b * 1000) / 10 : 0);
@@ -22,8 +23,16 @@ export function periodRange(period, today) {
 }
 
 const cache = new Map(); // shortcut: nhớ 30 giây trong RAM mỗi kỳ; chạy nhiều bản sao thì mỗi bản gọi riêng, vẫn đúng
-export async function fetchKho(base, secret, days, fetchFn = fetch) {
-  const key = base + '|' + days, hit = fetchFn === fetch ? cache.get(key) : null; if (hit && Date.now() - hit.t < 30e3) return hit.v;
+// Kho Tổng: giá vốn xuất dùng = doanh thu − lợi nhuận gộp, hàng hủy và giá trị tồn đọc từ các chỉ số của GET /internal/summary bên Kho Tổng.
+async function fetchTong(base, secret, days, fetchFn) {
+  const res = await fetchFn(base.replace(/\/$/, '') + '/internal/summary?days=' + days, { headers: { 'X-Sync-Secret': secret }, signal: AbortSignal.timeout(6000) });
+  const j = await res.json().catch(() => ({})); if (!res.ok) throw new Error(j.error || res.status);
+  const k = l => (j.kpis || []).find(x => String(x.label).startsWith(l))?.value, rev = k('Doanh thu ('), profit = k('Lợi nhuận gộp'), stock = k('Giá trị tồn kho'), waste = k('Giá trị hủy');
+  if ([rev, profit, stock, waste].some(x => typeof x !== 'number')) throw new Error('Kho Tổng trả dữ liệu không đúng định dạng');
+  return { used: r0(rev - profit), waste: r0(waste), stock: r0(stock) };
+}
+export async function fetchKho(base, secret, days, fetchFn = fetch, tongUrl = '') {
+  const key = base + '|' + tongUrl + '|' + days, hit = fetchFn === fetch ? cache.get(key) : null; if (hit && Date.now() - hit.t < 30e3) return hit.v;
   let v;
   try {
     const res = await fetchFn(base.replace(/\/$/, '') + '/internal/summary?days=' + days, { headers: { 'X-Sync-Secret': secret }, signal: AbortSignal.timeout(6000) });
@@ -31,6 +40,7 @@ export async function fetchKho(base, secret, days, fetchFn = fetch) {
     const t = (j.tables || []).find(x => x.title === 'Theo chi nhánh'); if (!t) throw new Error('KIỂM KHO CN trả dữ liệu không đúng định dạng');
     v = { ok: true, rows: new Map(t.rows.map(r => [r[0], { waste: r0(cell(r[2])), used: r0(cell(r[3])), stock: r0(cell(r[4])) }])) };
   } catch (e) { v = { ok: false, error: 'Chưa đọc được dữ liệu từ KIỂM KHO CN (' + (e.message || e) + ')', rows: new Map() }; }
+  if (v.ok && tongUrl) { try { v.rows.set(KHOTONG.name, await fetchTong(tongUrl, secret, days, fetchFn)); } catch (e) { v.warn = 'Chưa đọc được dữ liệu từ Kho Tổng (' + (e.message || e) + ')'; } }
   cache.set(key, { t: Date.now(), v }); return v;
 }
 
@@ -55,7 +65,7 @@ export function buildReport({ q, branches, ids, from, to, today, kho }) {
   const fundBal = fundBalance(q), nameOf = new Map([[0, 'Quỹ TK chi tiêu'], ...branches.map(b => [b.id, b.name])]);
   // Các lần nhập/sửa số dư đầu kỳ hiện ngay trong báo cáo (chi nhánh đang xem; xem cả chuỗi thì thêm quỹ TK chi tiêu).
   const adjustments = q(`select l.*, u.name by_name from opening_log l left join users u on u.id = l.user_id where l.branch_id in (${list}${all ? ',0' : ''}) order by l.id desc limit 30`).map(l => ({ ...l, branch: nameOf.get(l.branch_id) || '' }));
-  return { from, to, adjustments, fund_open: all ? q('select * from opening where branch_id = 0')[0] || null : null, kho_ok: kho.ok, kho_error: kho.ok ? '' : kho.error, cols, total, days, chain: all,
+  return { from, to, adjustments, fund_open: all ? q('select * from opening where branch_id = 0')[0] || null : null, kho_ok: kho.ok && !(kho.warn && ids.includes(KHOTONG.id)), kho_error: kho.ok ? (ids.includes(KHOTONG.id) ? kho.warn || '' : '') : kho.error, cols, total, days, chain: all,
     fund: { balance: fundBal, nap_period: q('select ifnull(sum(amount), 0) v from fund where date between ? and ?', from, to)[0].v, nap_total: nap },
     assets: { cash: total.open_cash + cum.rc - cum.ec, bank: total.open_bank + cum.rt - cum.eb, fund: all ? fundBal : null, stock: okAll ? sum('stock') : null } };
 }

@@ -1,9 +1,9 @@
 // Dữ liệu mẫu cho `npm run demo`: 2 chi nhánh (giống hub demo), 5 ngày doanh thu + chi tiêu khớp 5 ngày kiểm kho mẫu của KIỂM KHO CN (cần KIỂM KHO CN demo chạy ở cổng 3501 để có giá vốn và tồn kho).
-export function seedDemo({ run, hashPw, addDays, today }) {
+export function seedDemo({ run, q1, hashPw, addDays, today }) {
   run("insert into branches (id, name, address) values (1, 'Kẻng BBQ Quận 1', '12 Lê Lợi, Quận 1'), (2, 'Kẻng BBQ Quận 3', '88 Võ Văn Tần, Quận 3')");
   const pw = hashPw('demo1234');
   run("update users set name = 'Quản lý chuỗi (TỔNG)' where username = 'admin'");
-  for (const [u, n, r, b] of [['ql1', 'Phạm Quản Lý Q1', 'quanly', 1], ['lead1', 'Lê Leader Q1', 'leader', 1], ['ql2', 'Hoàng Quản Lý Q3', 'quanly', 2], ['lead2', 'Trần Leader Q3', 'leader', 2]]) run('insert into users (username, name, role, pass, branch_id) values (?,?,?,?,?)', u, n, r, pw, b);
+  for (const [u, n, r, b] of [['ql1', 'Phạm Quản Lý Q1', 'quanly', 1], ['lead1', 'Lê Leader Q1', 'leader', 1], ['ql2', 'Hoàng Quản Lý Q3', 'quanly', 2], ['lead2', 'Trần Leader Q3', 'leader', 2], ['ketoan1', 'Nguyễn Kế Toán', 'ketoan', null]]) run('insert into users (username, name, role, pass, branch_id) values (?,?,?,?,?)', u, n, r, pw, b);
   const at = d => d + 'T12:00:00.000Z', REV = { 1: 11.5e6, 2: 10.2e6 }; // doanh thu mỗi ngày ~ 3 lần giá vốn xuất dùng mẫu của KIỂM KHO CN
   for (const b of [1, 2]) for (let d = -5; d <= -1; d++) {
     const day = addDays(today, d), total = Math.round(REV[b] * (1 + ((d + b) % 3) * 0.08) / 1000) * 1000, cash = Math.round(total * (0.38 + ((d + 9) % 4) * 0.03) / 1000) * 1000;
@@ -19,7 +19,12 @@ export function seedDemo({ run, hashPw, addDays, today }) {
     run('insert into fund (date, amount, note, user_id, created_at, exp_id) values (?,?,?,1,?,?)', day, amt, note, at(day), e); }
   for (const [b, d, amt, cat, note, uid] of [[1, -5, 3.2e6, 'Rau Củ Quả', 'Rau củ mua chợ', 3], [2, -4, 2.4e6, 'Gia Vị', 'Gia vị, nước sốt', 5], [1, -3, 4.1e6, 'Mua hàng nhập kho', 'Hải sản mua gấp cuối tuần', 3], [2, -1, 1.7e6, 'Khác', 'Túi, khăn giấy', 5]])
     run("insert into expenses (branch_id, date, cat, amount, method, note, user_id, created_at) values (?,?,?,?,'tkchitieu',?,?,?)", b, addDays(today, d), cat, amt, note, uid, at(addDays(today, d)));
+  // Kho Tổng là chi nhánh có sẵn (id 9001): doanh thu và chi phí mẫu, Kế Toán được cấp Kho Tổng + Quận 1
+  const ketoan = q1("select id from users where username = 'ketoan1'").id; for (const b of [9001, 1]) run('insert into grants (user_id, branch_id) values (?, ?)', ketoan, b);
+  for (let d = -5; d <= -1; d++) { const day = addDays(today, d); run('insert into revenue (branch_id, date, cash, transfer, note, user_id, created_at) values (9001, ?, ?, ?, \'\', ?, ?)', day, 2.2e6, 3.8e6, ketoan, at(day));
+    run("insert into expenses (branch_id, date, cat, amount, method, note, user_id, created_at) values (9001, ?, 'Lương & phụ cấp', 1.2e6, 'tienmat', 'Lương nhân viên kho', ?, ?)", day, ketoan, at(day)); }
+  run("insert into expenses (branch_id, date, cat, amount, method, note, user_id, created_at) values (9001, ?, 'Mặt bằng', 5e6, 'chuyenkhoan', 'Tiền thuê kho', ?, ?)", addDays(today, -5), ketoan, at(addDays(today, -5)));
   const op0 = at(addDays(today, -7)); // số dư đầu kỳ: bắt đầu ghi sổ trước ngày giao dịch mẫu đầu tiên
-  for (const [b, c, bk] of [[1, 5e6, 40e6], [2, 3e6, 25e6], [0, 0, 2e6]]) { run('insert into opening (branch_id, start_date, cash, bank, user_id, created_at) values (?,?,?,?,1,?)', b, addDays(today, -7), c, bk, op0);
+  for (const [b, c, bk] of [[1, 5e6, 40e6], [2, 3e6, 25e6], [9001, 3e6, 20e6], [0, 0, 2e6]]) { run('insert into opening (branch_id, start_date, cash, bank, user_id, created_at) values (?,?,?,?,1,?)', b, addDays(today, -7), c, bk, op0);
     run('insert into opening_log (branch_id, at, user_id, new_start, new_cash, new_bank, reason) values (?,?,1,?,?,?,?)', b, op0, addDays(today, -7), c, bk, ''); }
 }

@@ -2,9 +2,10 @@
 import { $, $$, api, post, esc, vnd, today, addDays, dmy, dmyFull, dow, toast, safe, modal, confirmBox, ic, gi, initials, download, XLSX_T } from '/core.js';
 import { buildXlsx } from '/xlsx-lite.js';
 
-const me = { user: null, chain: false, leader: false, demo: false, cats: [], chitieu: [], nap: '', mua: [], op: [], methods: {}, branches: [] };
+const me = { user: null, chain: false, acc: false, leader: false, demo: false, cats: [], chitieu: [], nap: '', mua: [], op: [], methods: {}, branches: [] };
 const multi = () => me.branches.length > 1 && !me.user.branch_id;
-const canWrite = () => !!me.user.branch_id;
+const canWrite = () => !!me.user.branch_id || me.acc;
+const pickSel = (id = 'b', label = 'Chi nhánh') => me.chain || me.acc ? `<p><label for="${id}">${label}</label><select id="${id}">${me.branches.map(b => `<option value="${b.id}">${esc(b.name)}</option>`).join('')}</select></p>` : '';
 const viewOnly = () => canWrite() ? '' : `<div class="notice">${ic('alert')} Tài khoản tổng chỉ xem. Muốn nhập số liệu, hãy đăng nhập tài khoản của chi nhánh.</div>`;
 const PERIODS = { 7: '7 ngày gần nhất', 30: '30 ngày gần nhất', 90: '90 ngày gần nhất', thang: 'Tháng này' };
 let per = localStorage.getItem('tc-period') || '7'; if (!PERIODS[per]) per = '7';
@@ -21,6 +22,7 @@ const bindMoney = root => $$('.mny', root).forEach(i => i.oninput = () => { cons
 const mv = el => Number(String(el.value).replace(/\D/g, '')) || 0;
 const setMny = (el, n) => (el.value = n ? Number(n).toLocaleString('vi-VN') : '');
 const dateInput = (id, val = today()) => `<p><label for="${id}">Ngày</label><input id="${id}" type="date" value="${val}" max="${today()}" min="${addDays(today(), -62)}" required></p>`;
+const accNone = '<div class="card empty">Bạn chưa được phân quyền chi nhánh nào. Hãy liên hệ quản lý chuỗi (TỔNG).</div>';
 const noBranch = '<div class="card empty">Chưa có chi nhánh nào. Hãy tạo chi nhánh ở KẺNG BBQ TỔNG.</div>';
 
 // biểu đồ cột chồng: doanh thu theo ngày, tách tiền mặt / chuyển khoản
@@ -61,22 +63,22 @@ const viewOnlyTong = () => me.chain ? '<div class="notice">Tài khoản tổng c
 // Mỗi hàm vẽ form vào host, gọi done() sau khi lưu.
 async function revenueForm(host, done) {
   const list = await api(`/api/revenue?from=${addDays(today(), -29)}&to=${today()}`);
-  host.innerHTML = `<form id="f"><div class="form-grid">${dateInput('d')}${mny('c', 'Tiền mặt (₫)')}${mny('t', 'Chuyển khoản (₫)')}<p><label for="n">Ghi chú</label><input id="n" maxlength="300" placeholder="Ví dụ: cuối tuần đông khách"></p><p><button class="primary" style="width:100%">Lưu doanh thu</button></p></div><p class="muted" id="tot" style="margin:10px 0 0"></p></form>`;
+  host.innerHTML = `<form id="f"><div class="form-grid">${pickSel()}${dateInput('d')}${mny('c', 'Tiền mặt (₫)')}${mny('t', 'Chuyển khoản (₫)')}<p><label for="n">Ghi chú</label><input id="n" maxlength="300" placeholder="Ví dụ: cuối tuần đông khách"></p><p><button class="primary" style="width:100%">Lưu doanh thu</button></p></div><p class="muted" id="tot" style="margin:10px 0 0"></p></form>`;
   const f = $('#f', host); bindMoney(f);
-  const upd = () => { $('#tot', f).textContent = `Tổng doanh thu ngày: ${vnd(mv($('#c', f)) + mv($('#t', f)))}`; }, fill = () => { const x = list.find(r => r.date === $('#d', f).value); setMny($('#c', f), x?.cash); setMny($('#t', f), x?.transfer); $('#n', f).value = x?.note || ''; upd(); };
-  $('#d', f).onchange = fill; f.oninput = upd; fill();
-  f.onsubmit = safe(async e => { e.preventDefault(); await post('/api/revenue', { date: $('#d', f).value, cash: mv($('#c', f)), transfer: mv($('#t', f)), note: $('#n', f).value }); toast('Đã lưu doanh thu'); done(); });
+  const upd = () => { $('#tot', f).textContent = `Tổng doanh thu ngày: ${vnd(mv($('#c', f)) + mv($('#t', f)))}`; }, fill = () => { const x = list.find(r => r.date === $('#d', f).value && (!$('#b', f) || String(r.branch_id) === $('#b', f).value)); setMny($('#c', f), x?.cash); setMny($('#t', f), x?.transfer); $('#n', f).value = x?.note || ''; upd(); };
+  $('#d', f).onchange = fill; if ($('#b', f)) $('#b', f).onchange = fill; f.oninput = upd; fill();
+  f.onsubmit = safe(async e => { e.preventDefault(); await post('/api/revenue', { branch_id: $('#b', f)?.value, date: $('#d', f).value, cash: mv($('#c', f)), transfer: mv($('#t', f)), note: $('#n', f).value }); toast('Đã lưu doanh thu'); done(); });
   return list;
 }
 function spendForm(host, done) { // chi tiêu = chi phí mua hàng, trừ vào TK chi tiêu
-  host.innerHTML = `<form id="f"><div class="form-grid">${dateInput('d')}<p><label for="k">Phân loại</label><select id="k">${me.chitieu.map(c => `<option>${esc(c)}</option>`).join('')}</select></p>${mny('a', 'Số tiền (₫)')}<p><label for="n">Mua gì</label><input id="n" maxlength="300" placeholder="Mua gì, ở đâu"></p><p><button class="primary" style="width:100%">Lưu chi tiêu</button></p></div>
+  host.innerHTML = `<form id="f"><div class="form-grid">${pickSel()}${dateInput('d')}<p><label for="k">Phân loại</label><select id="k">${me.chitieu.map(c => `<option>${esc(c)}</option>`).join('')}</select></p>${mny('a', 'Số tiền (₫)')}<p><label for="n">Mua gì</label><input id="n" maxlength="300" placeholder="Mua gì, ở đâu"></p><p><button class="primary" style="width:100%">Lưu chi tiêu</button></p></div>
     <p class="muted" style="margin:10px 0 0">Trừ vào tài khoản chi tiêu dùng chung. Chọn "Mua hàng nhập kho" thì không trừ vào lãi (giá vốn đã tính theo kiểm kho); các phân loại khác được trừ vào lãi.</p></form>`;
   const f = $('#f', host); bindMoney(f);
-  f.onsubmit = safe(async e => { e.preventDefault(); await post('/api/expenses', { date: $('#d', f).value, cat: $('#k', f).value, amount: mv($('#a', f)), note: $('#n', f).value }); toast('Đã lưu chi tiêu'); done(); });
+  f.onsubmit = safe(async e => { e.preventDefault(); await post('/api/expenses', { branch_id: $('#b', f)?.value, date: $('#d', f).value, cat: $('#k', f).value, amount: mv($('#a', f)), note: $('#n', f).value }); toast('Đã lưu chi tiêu'); done(); });
 }
 function costForm(host, done) { // chi phí: quản lý chi nhánh và tổng, trừ thẳng vào tổng tiền quán
   const optg = (label, list) => `<optgroup label="${label}">${list.map(c => `<option>${esc(c)}</option>`).join('')}</optgroup>`;
-  host.innerHTML = `<form id="f"><div class="form-grid">${me.chain ? `<p><label for="b">Chi nhánh</label><select id="b">${me.branches.map(b => `<option value="${b.id}">${esc(b.name)}</option>`).join('')}</select></p>` : ''}${dateInput('d')}
+  host.innerHTML = `<form id="f"><div class="form-grid">${pickSel()}${dateInput('d')}
     <p><label for="k">Khoản chi phí</label><select id="k">${optg('Chi phí vận hành', me.op)}${optg('Chi phí mua hàng (biến đổi)', me.mua.filter(c => c !== me.nap))}</select></p>${mny('a', 'Số tiền (₫)')}
     <p><label for="m">Trả bằng</label><select id="m"><option value="tienmat">Tiền mặt</option><option value="chuyenkhoan">Chuyển khoản</option></select></p><p><label for="n">Ghi chú</label><input id="n" maxlength="300" placeholder="Nội dung khoản chi"></p><p><button class="primary" style="width:100%">Lưu chi phí</button></p></div>
     <p class="muted" style="margin:10px 0 0">Trừ thẳng vào tổng tiền quán (tiền mặt hoặc ngân hàng), không đi qua tài khoản chi tiêu.</p></form>`;
@@ -103,7 +105,7 @@ async function doanhThu(el) {
 // ================= CHI TIÊU (tài khoản chi tiêu: số dư, lịch sử, nạp tiền) =================
 const fl = { from: '', to: '', user: '' };
 function napForm(host, done) { // nạp tiền chi tiêu: trừ ngân hàng của quán, ghi là chi phí mua hàng "Nạp tiền chi tiêu"
-  host.innerHTML = `<form id="f"><div class="form-grid">${me.chain ? `<p><label for="b">Ghi chi phí cho chi nhánh</label><select id="b">${me.branches.map(b => `<option value="${b.id}">${esc(b.name)}</option>`).join('')}</select></p>` : ''}${dateInput('d')}${mny('a', 'Số tiền nạp (₫)')}<p><label for="n">Ghi chú</label><input id="n" maxlength="300" placeholder="Ví dụ: nạp đầu tuần"></p><p><button class="primary" style="width:100%">Nạp tiền</button></p></div>
+  host.innerHTML = `<form id="f"><div class="form-grid">${pickSel('b', 'Ghi chi phí cho chi nhánh')}${dateInput('d')}${mny('a', 'Số tiền nạp (₫)')}<p><label for="n">Ghi chú</label><input id="n" maxlength="300" placeholder="Ví dụ: nạp đầu tuần"></p><p><button class="primary" style="width:100%">Nạp tiền</button></p></div>
     <p class="muted" style="margin:10px 0 0">Tiền trừ vào tài khoản ngân hàng của quán, đồng thời ghi vào Chi phí mua hàng với tên "${esc(me.nap)}".</p></form>`;
   const f = $('#f', host); bindMoney(f);
   f.onsubmit = safe(async e => { e.preventDefault(); await post('/api/fund/nap', { branch_id: $('#b', f)?.value, date: $('#d', f).value, amount: mv($('#a', f)), note: $('#n', f).value }); toast('Đã nạp tiền chi tiêu'); done(); });
@@ -202,14 +204,23 @@ async function soDuDauKy(el) {
   $$('[data-e]', el).forEach(b => b.onclick = () => { const x = all.find(y => String(y.id) === b.dataset.e); openForm(x, x.fund, () => soDuDauKy(el)); });
 }
 
+// ================= PHÂN QUYỀN KẾ TOÁN (chỉ TỔNG) =================
+async function phanQuyen(el) {
+  const d = await api('/api/grants');
+  el.innerHTML = `<div class="page-head"><div><h1>Phân quyền Kế Toán</h1><div class="upd">Tổng chọn mỗi Kế Toán được xem và nhập tài chính của chi nhánh nào (gồm Kho Tổng). Tài khoản Kế Toán tạo ở KẺNG BBQ TỔNG, trang TÀI CHÍNH, vai trò Kế Toán. Kế Toán không sửa được số dư đầu kỳ.</div></div></div>
+    ${d.accountants.length ? d.accountants.map(a => `<div class="card"><h2>${gi('contact')} ${esc(a.name)} <span class="muted">${esc(a.username)}${a.active ? '' : ' · đã khóa'}</span></h2><div class="row" style="flex-wrap:wrap;gap:6px 18px">${d.branches.map(b => `<label style="display:flex;gap:6px;align-items:center"><input type="checkbox" value="${b.id}" ${a.branch_ids.includes(b.id) ? 'checked' : ''}> ${esc(b.name)}</label>`).join('')}</div>
+      <p style="margin-bottom:0"><button class="primary" data-s="${a.id}">Lưu phân quyền</button></p></div>`).join('') : '<div class="card empty">Chưa có tài khoản Kế Toán nào.</div>'}`;
+  $$('[data-s]', el).forEach(b => b.onclick = safe(async () => { await post('/api/grants', { user_id: Number(b.dataset.s), branch_ids: $$('input:checked', b.closest('.card')).map(i => Number(i.value)) }); toast('Đã lưu phân quyền'); }));
+}
+
 // ================= KHUNG TRANG, ĐĂNG NHẬP =================
 const ITEMS = [{ id: 'tong-quan', label: 'Tổng quan', icon: 'chart', fn: tongQuan, mgr: true }, { id: 'doanh-thu', label: 'Doanh thu', icon: 'cash', fn: doanhThu, mgr: true }, { id: 'chi-phi', label: 'Chi phí', icon: 'receipt', fn: chiPhi, mgr: true },
-  { id: 'chi-tieu', label: 'Chi tiêu', icon: 'cart', fn: chiTieu }, { id: 'bao-cao', label: 'Báo cáo', icon: 'table', fn: baoCao, mgr: true }, { id: 'so-du', label: 'Số dư đầu kỳ', icon: 'wallet', fn: soDuDauKy, mgr: true }];
+  { id: 'chi-tieu', label: 'Chi tiêu', icon: 'cart', fn: chiTieu }, { id: 'bao-cao', label: 'Báo cáo', icon: 'table', fn: baoCao, mgr: true }, { id: 'so-du', label: 'Số dư đầu kỳ', icon: 'wallet', fn: soDuDauKy, mgr: true }, { id: 'phan-quyen', label: 'Phân quyền', icon: 'key', fn: phanQuyen, chainOnly: true }];
 
 async function boot() {
   let data; try { data = await api('/api/auth/me'); } catch { return renderAuth((await api('/api/auth/hint').catch(() => ({}))).hint); }
-  Object.assign(me, { user: data.user, chain: data.chain, leader: data.leader, demo: data.demo, cats: data.cats, chitieu: data.chitieu, nap: data.nap, mua: data.mua, op: data.op, methods: data.methods, branches: data.branches });
-  const items = ITEMS.filter(i => !i.mgr || !me.leader), ids = new Set(items.map(i => i.id)), home = items[0].id, tabs = items.slice(0, 4), noMore = items.length <= 4, roleLabel = me.chain ? 'TỔNG' : me.leader ? 'Leader' : 'Quản lý';
+  Object.assign(me, { user: data.user, chain: data.chain, acc: data.acc, leader: data.leader, demo: data.demo, cats: data.cats, chitieu: data.chitieu, nap: data.nap, mua: data.mua, op: data.op, methods: data.methods, branches: data.branches });
+  const items = ITEMS.filter(i => (!i.mgr || !me.leader) && (!i.chainOnly || me.chain)), ids = new Set(items.map(i => i.id)), home = items[0].id, tabs = items.slice(0, 4), noMore = items.length <= 4, roleLabel = me.chain ? 'TỔNG' : me.leader ? 'Leader' : me.acc ? 'Kế toán' : 'Quản lý';
   const link = i => `<a href="#/${i.id}" data-id="${i.id}"><span class="ic">${gi(i.icon)}</span><span class="lbl">${esc(i.short || i.label)}</span></a>`;
   const brand = `<a class="brand" href="#/"><img src="/logo.png" alt="Logo Kẻng BBQ"><span><b>Tài Chính CN</b><small>Kẻng BBQ · ${roleLabel}</small></span></a>`;
   const meHtml = `<span class="av" aria-hidden="true">${esc(initials(me.user.name.replace(/\(.*\)/, '').trim()))}</span><div><b>${esc(me.user.name)}</b>${roleLabel}</div>`;
@@ -236,7 +247,7 @@ async function boot() {
     let id = location.hash.replace(/^#\/?/, '').split('?')[0];
     if (!ids.has(id)) { if (id) return (location.hash = '#/' + home); id = home; }
     $$('[data-id]').forEach(a => a.classList.toggle('on', a.dataset.id === id));
-    const view = $('#view'); view.innerHTML = me.branches.length ? '<p class="muted">Đang tải…</p>' : noBranch;
+    const view = $('#view'); view.innerHTML = me.branches.length ? '<p class="muted">Đang tải…</p>' : me.acc ? accNone : noBranch;
     try { if (me.branches.length) await items.find(i => i.id === id).fn(view); } catch (e) { view.innerHTML = `<div class="card empty">${esc(e.message)}</div>`; }
     scrollTo(0, 0);
   }

@@ -10,7 +10,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { DatabaseSync } from 'node:sqlite';
-import { buildReport, financeSummary, fetchKho, fundBalance, periodRange, addDays, CATS, MUA_CATS, CHITIEU_CATS, OP_CATS, METHODS, NAP, KHO } from './report.js';
+import { buildReport, financeSummary, fetchKho, fundBalance, periodRange, addDays, CATS, KHOTONG, MUA_CATS, CHITIEU_CATS, OP_CATS, METHODS, NAP, KHO } from './report.js';
 import { verifySso, ssoFail } from './sso.js';
 
 const ROOT = path.dirname(fileURLToPath(import.meta.url)), PUBLIC = path.join(ROOT, 'public');
@@ -27,10 +27,10 @@ const hashPw = pw => { const salt = crypto.randomBytes(16).toString('hex'); retu
 const checkPw = (pw, h) => { const [salt, key] = String(h).split(':'); if (!salt || !key) return false; const a = crypto.scryptSync(pw, salt, 32), b = Buffer.from(key, 'hex'); return a.length === b.length && crypto.timingSafeEqual(a, b); };
 const sameSecret = (got, want) => { const a = Buffer.from(String(got || '')), b = Buffer.from(String(want || '')); return a.length === b.length && a.length > 0 && crypto.timingSafeEqual(a, b); };
 const USERNAME = /^[a-z0-9._-]{3,30}$/;
-export const ROLES = ['quanly', 'leader'];
+export const ROLES = ['quanly', 'leader', 'ketoan']; // ketoan = Kế Toán: không gắn chi nhánh, TỔNG phân chi nhánh được xem và nhập (bảng grants)
 const BACK_DAYS = 62; // chỉ cho nhập lùi tối đa ~2 tháng, tránh sửa số của kỳ đã chốt từ lâu
 
-export function createApp({ dbPath = ':memory:', demo = false, seed, syncSecret = '', khoUrl = 'http://localhost:3501', fetchFn } = {}) {
+export function createApp({ dbPath = ':memory:', demo = false, seed, syncSecret = '', khoUrl = 'http://localhost:3501', khoTongUrl = 'http://localhost:3100', fetchFn } = {}) {
   const db = new DatabaseSync(dbPath);
   db.exec(`create table if not exists users (id integer primary key autoincrement, username text unique not null, name text not null, role text not null default 'quanly', pass text not null, branch_id integer, active integer not null default 1);
     create table if not exists sessions (token text primary key, user_id integer not null, created_at text not null);
@@ -40,10 +40,12 @@ export function createApp({ dbPath = ':memory:', demo = false, seed, syncSecret 
     create index if not exists ix_exp on expenses (branch_id, date);
     create table if not exists opening (branch_id integer primary key, start_date text not null, cash integer not null default 0, bank integer not null default 0, user_id integer, created_at text not null);
     create table if not exists opening_log (id integer primary key autoincrement, branch_id integer not null, at text not null, user_id integer, old_start text, old_cash integer, old_bank integer, new_start text not null, new_cash integer not null, new_bank integer not null, reason text not null default '');
+    create table if not exists grants (user_id integer not null, branch_id integer not null, primary key (user_id, branch_id));
     create table if not exists fund (exp_id integer, id integer primary key autoincrement, date text not null, amount integer not null, note text not null default '', user_id integer, created_at text not null);`);
   const q = (sql, ...a) => db.prepare(sql).all(...a), q1 = (sql, ...a) => db.prepare(sql).get(...a), run = (sql, ...a) => db.prepare(sql).run(...a);
   const tx = fn => { db.exec('begin'); try { const r = fn(); db.exec('commit'); return r; } catch (e) { db.exec('rollback'); throw e; } };
   const now = () => new Date(), todayStr = () => dateStr(now());
+  run('insert or ignore into branches (id, name, address) values (?, ?, ?)', KHOTONG.id, KHOTONG.name, 'Kho trung tâm của chuỗi');
   let firstAdminNote = '';
   if (!q1('select 1 from users')) {
     const pw = demo ? 'demo1234' : crypto.randomBytes(5).toString('hex');
@@ -57,17 +59,25 @@ export function createApp({ dbPath = ':memory:', demo = false, seed, syncSecret 
   const pub = u => ({ id: u.id, username: u.username, name: u.name, role: u.role, branch_id: u.branch_id ?? null });
   const activeBranches = () => q('select id, name, address from branches where active = 1 order by id');
   const isChain = u => !u.branch_id && u.role === 'quanly';
+  const isAcc = u => u.role === 'ketoan';
+  const grantedIds = u => q('select g.branch_id id from grants g join branches b on b.id = g.branch_id where g.user_id = ? and b.active = 1', u.id).map(r => r.id);
+  const myBranches = u => u.branch_id ? activeBranches().filter(b => b.id === u.branch_id) : isAcc(u) ? activeBranches().filter(b => grantedIds(u).includes(b.id)) : activeBranches(); // Kế Toán chỉ thấy chi nhánh TỔNG đã cấp
   const needMgr = u => { if (u.role === 'leader') throw bad('Leader chỉ nhập chi tiêu bằng tài khoản chi tiêu', 403); }; // doanh thu, lãi lỗ: quản lý và tổng
   const scopeIds = (user, req, query) => {
-    const all = activeBranches().map(b => b.id); if (user.branch_id) return all.includes(user.branch_id) ? [user.branch_id] : [];
+    const all = myBranches(user).map(b => b.id); if (user.branch_id) return all;
     const pick = String(req.headers['x-branch'] || query.branch || 'all'); if (pick === 'all') return all;
     const id = Number(pick); if (!all.includes(id)) throw bad('Chi nhánh không hợp lệ'); return [id];
   };
   const writeBranch = user => { if (!user.branch_id || !q1('select 1 from branches where id = ? and active = 1', user.branch_id)) throw bad('Tài khoản tổng chỉ xem, hãy đăng nhập tài khoản của chi nhánh để nhập', 403); return user.branch_id; };
+  // chi nhánh được ghi sổ: quản lý/leader theo tài khoản; Kế Toán chọn trong các chi nhánh được cấp; TỔNG chỉ khi chainOk (chi phí, nạp quỹ)
+  const pickBranch = (user, body, chainOk) => {
+    if (isAcc(user)) { const b = int(body.branch_id, 'chi nhánh', { min: 1 }); if (!grantedIds(user).includes(b)) throw bad('Bạn chưa được phân quyền chi nhánh này', 403); return b; }
+    return chainOk && isChain(user) ? int(body.branch_id, 'chi nhánh', { min: 1 }) : writeBranch(user);
+  };
   const inList = ids => ids.length ? ids.join(',') : '0';
   const okDate = (v, branch = 0, fund = false) => { const d = date(v), t = todayStr();
     for (const id of [branch, fund ? 0 : -1]) { const st = id >= 0 && q1('select start_date s from opening where branch_id = ?', id)?.s; if (st && d < st) throw bad(`${id ? 'Chi nhánh' : 'Tài khoản chi tiêu'} bắt đầu ghi sổ từ ${st}, không nhập ngày trước đó (đã nằm trong số dư đầu kỳ)`); } if (d > t) throw bad('Không nhập được ngày trong tương lai'); if (d < addDays(t, -BACK_DAYS)) throw bad(`Chỉ nhập lùi tối đa ${BACK_DAYS} ngày`); return d; };
-  const kho = days => fetchKho(khoUrl, syncSecret, days, fetchFn);
+  const kho = days => fetchKho(khoUrl, syncSecret, days, fetchFn, khoTongUrl);
   const nameOf = id => q1('select name from branches where id = ?', id)?.name || '';
 
   // ---------- API ----------
@@ -81,7 +91,7 @@ export function createApp({ dbPath = ':memory:', demo = false, seed, syncSecret 
     res.setHeader('Set-Cookie', `sid_tc=${token}; HttpOnly; SameSite=Lax; Path=/; Max-Age=${30 * 86400}`); return { ok: true };
   }, true);
   R('POST', '/api/auth/logout', ({ req }, res) => { const t = parseCookie(req.headers.cookie).sid_tc; if (t) run('delete from sessions where token = ?', t); res.setHeader('Set-Cookie', 'sid_tc=; HttpOnly; Path=/; Max-Age=0'); return { ok: true }; }, true);
-  R('GET', '/api/auth/me', ({ user }) => ({ user: pub(user), chain: isChain(user), leader: user.role === 'leader', demo, cats: CATS, chitieu: CHITIEU_CATS, nap: NAP, mua: MUA_CATS, op: OP_CATS, methods: METHODS, branches: user.branch_id ? activeBranches().filter(b => b.id === user.branch_id) : activeBranches() }));
+  R('GET', '/api/auth/me', ({ user }) => ({ user: pub(user), chain: isChain(user), acc: isAcc(user), leader: user.role === 'leader', demo, cats: CATS, chitieu: CHITIEU_CATS, nap: NAP, mua: MUA_CATS, op: OP_CATS, methods: METHODS, branches: myBranches(user) }));
   R('POST', '/api/auth/password', ({ user, body }) => {
     if (!checkPw(String(body.old_password ?? ''), user.pass)) throw bad('Mật khẩu hiện tại không đúng', 403); const n = String(body.new_password ?? ''); if (n.length < 6) throw bad('Mật khẩu mới tối thiểu 6 ký tự');
     run('update users set pass = ? where id = ?', hashPw(n), user.id); return { ok: true };
@@ -99,11 +109,11 @@ export function createApp({ dbPath = ':memory:', demo = false, seed, syncSecret 
     return q(`select r.*, u.name by_name from revenue r left join users u on u.id = r.user_id where r.branch_id in (${inList(ids)}) and r.date between ? and ? order by r.date desc, r.branch_id limit 400`, from, to).map(r => ({ ...r, branch: nameOf(r.branch_id), total: r.cash + r.transfer }));
   });
   R('POST', '/api/revenue', ({ user, body }) => {
-    needMgr(user); const b = writeBranch(user), d = okDate(body.date, b), cash = money(body.cash, 'tiền mặt'), transfer = money(body.transfer, 'chuyển khoản');
+    needMgr(user); const b = pickBranch(user, body, false), d = okDate(body.date, b), cash = money(body.cash, 'tiền mặt'), transfer = money(body.transfer, 'chuyển khoản');
     run(`insert into revenue (branch_id, date, cash, transfer, note, user_id, created_at) values (?,?,?,?,?,?,?) on conflict(branch_id, date) do update set cash = excluded.cash, transfer = excluded.transfer, note = excluded.note, user_id = excluded.user_id, created_at = excluded.created_at`,
       b, d, cash, transfer, str(body.note, 'ghi chú', 300, false), user.id, now().toISOString()); return { ok: true };
   });
-  R('POST', '/api/revenue/:id/delete', ({ user, params }) => { needMgr(user); const b = writeBranch(user); if (!q1('select 1 from revenue where id = ? and branch_id = ?', int(params.id, 'dòng', { min: 1 }), b)) throw bad('Không tìm thấy', 404); run('delete from revenue where id = ?', Number(params.id)); return { ok: true }; });
+  R('POST', '/api/revenue/:id/delete', ({ user, params }) => { needMgr(user); const rv = q1('select branch_id from revenue where id = ?', int(params.id, 'dòng', { min: 1 })); if (!rv || (isAcc(user) ? !grantedIds(user).includes(rv.branch_id) : rv.branch_id !== writeBranch(user))) throw bad('Không tìm thấy', 404); run('delete from revenue where id = ?', Number(params.id)); return { ok: true }; });
 
   // chi tiêu
   const expOut = e => ({ ...e, branch: nameOf(e.branch_id), method_label: METHODS[e.method] });
@@ -113,14 +123,14 @@ export function createApp({ dbPath = ':memory:', demo = false, seed, syncSecret 
   });
   // Chi tiêu (quản lý chi nhánh, leader): luôn là chi phí mua hàng, luôn trừ vào TK chi tiêu dùng chung.
   R('POST', '/api/expenses', ({ user, body }) => {
-    const b = writeBranch(user), d = okDate(body.date, b, true), cat = body.cat ? str(body.cat, 'phân loại') : KHO, amount = money(body.amount, 'số tiền', 1);
+    const b = pickBranch(user, body, false), d = okDate(body.date, b, true), cat = body.cat ? str(body.cat, 'phân loại') : KHO, amount = money(body.amount, 'số tiền', 1);
     return tx(() => { const bal = fundBalance(q); if (amount > bal) throw bad(`Tài khoản chi tiêu chỉ còn ${bal.toLocaleString('vi-VN')} ₫, không đủ để chi`, 409);
       if (!CHITIEU_CATS.includes(cat)) throw bad('Phân loại chi tiêu không hợp lệ');
       return { id: Number(run('insert into expenses (branch_id, date, cat, amount, method, note, user_id, created_at) values (?,?,?,?,?,?,?,?)', b, d, cat, amount, 'tkchitieu', str(body.note, 'ghi chú', 300, false), user.id, now().toISOString()).lastInsertRowid) }; });
   });
   // Chi phí (chỉ quản lý chi nhánh và quản lý chuỗi): trừ thẳng vào tổng tiền quán (tiền mặt hoặc ngân hàng), gồm chi phí mua hàng (biến đổi) và chi phí vận hành.
   R('POST', '/api/costs', ({ user, body }) => {
-    needMgr(user); const b = isChain(user) ? int(body.branch_id, 'chi nhánh', { min: 1 }) : writeBranch(user); if (!q1('select 1 from branches where id = ? and active = 1', b)) throw bad('Chi nhánh không hợp lệ');
+    needMgr(user); const b = pickBranch(user, body, true); if (!q1('select 1 from branches where id = ? and active = 1', b)) throw bad('Chi nhánh không hợp lệ');
     const d = okDate(body.date, b), cat = str(body.cat, 'khoản chi'), method = str(body.method, 'hình thức'), amount = money(body.amount, 'số tiền', 1);
     if (!CATS.includes(cat) || cat === NAP) throw bad('Khoản chi không hợp lệ (Nạp tiền chi tiêu nhập ở mục Chi tiêu)'); if (method !== 'tienmat' && method !== 'chuyenkhoan') throw bad('Chi phí trả bằng tiền mặt hoặc chuyển khoản');
     return { id: Number(run('insert into expenses (branch_id, date, cat, amount, method, note, user_id, created_at) values (?,?,?,?,?,?,?,?)', b, d, cat, amount, method, str(body.note, 'ghi chú', 300, false), user.id, now().toISOString()).lastInsertRowid) };
@@ -129,7 +139,7 @@ export function createApp({ dbPath = ':memory:', demo = false, seed, syncSecret 
     const e = q1('select * from expenses where id = ?', int(params.id, 'dòng', { min: 1 })); if (!e) throw bad('Không tìm thấy', 404);
     if (e.cat === NAP) throw bad('Lần nạp tiền chi tiêu xóa ở mục Chi tiêu', 409);
     if (isChain(user)) { if (e.method === 'tkchitieu') throw bad('Tài khoản tổng không xóa khoản chi tiêu của chi nhánh', 403); }
-    else { if (e.branch_id !== writeBranch(user)) throw bad('Không tìm thấy', 404);
+    else { if (isAcc(user) ? !grantedIds(user).includes(e.branch_id) : e.branch_id !== writeBranch(user)) throw bad('Không tìm thấy', 404);
       if (user.role === 'leader' && (e.user_id !== user.id || e.method !== 'tkchitieu' || e.created_at.slice(0, 10) !== now().toISOString().slice(0, 10))) throw bad('Leader chỉ xóa được khoản chi tiêu mình vừa nhập hôm nay', 403); }
     run('delete from expenses where id = ?', e.id); return { ok: true };
   });
@@ -144,7 +154,7 @@ export function createApp({ dbPath = ':memory:', demo = false, seed, syncSecret 
       people: q("select distinct u.id, u.name from users u where u.id in (select user_id from expenses where method = 'tkchitieu') or u.id in (select user_id from fund) order by u.name") };
   });
   R('POST', '/api/fund/nap', ({ user, body }) => { // nạp: trừ ngân hàng của quán (ghi chi phí chuyển khoản cho một chi nhánh) và cộng vào quỹ chi tiêu
-    needMgr(user); const b = isChain(user) ? int(body.branch_id, 'chi nhánh', { min: 1 }) : writeBranch(user); if (!q1('select 1 from branches where id = ? and active = 1', b)) throw bad('Chi nhánh không hợp lệ');
+    needMgr(user); const b = pickBranch(user, body, true); if (!q1('select 1 from branches where id = ? and active = 1', b)) throw bad('Chi nhánh không hợp lệ');
     const d = okDate(body.date, b, true), amount = money(body.amount, 'số tiền', 1), note = str(body.note, 'ghi chú', 300, false), at = now().toISOString();
     return tx(() => { const e = Number(run('insert into expenses (branch_id, date, cat, amount, method, note, user_id, created_at) values (?,?,?,?,?,?,?,?)', b, d, NAP, amount, 'chuyenkhoan', note, user.id, at).lastInsertRowid);
       return { id: Number(run('insert into fund (date, amount, note, user_id, created_at, exp_id) values (?,?,?,?,?,?)', d, amount, note, user.id, at, e).lastInsertRowid) }; });
@@ -156,9 +166,9 @@ export function createApp({ dbPath = ':memory:', demo = false, seed, syncSecret 
 
   // số dư đầu kỳ: mọi quản lý xem được (chi nhánh mình), chỉ quản lý chuỗi (TỔNG) nhập và sửa; mỗi lần sửa ghi lại số cũ, số mới, người sửa, lý do
   R('GET', '/api/opening', ({ user }) => { needMgr(user);
-    const rows = activeBranches().filter(b => !user.branch_id || b.id === user.branch_id).map(b => ({ id: b.id, name: b.name, ...(q1('select start_date, cash, bank from opening where branch_id = ?', b.id) || { start_date: '', cash: 0, bank: 0 }) }));
+    const vis = myBranches(user).map(b => b.id), rows = myBranches(user).map(b => ({ id: b.id, name: b.name, ...(q1('select start_date, cash, bank from opening where branch_id = ?', b.id) || { start_date: '', cash: 0, bank: 0 }) }));
     const fund = isChain(user) ? q1('select start_date, bank from opening where branch_id = 0') || { start_date: '', bank: 0 } : null;
-    return { can_edit: isChain(user), rows, fund, log: q(`select l.*, u.name by_name from opening_log l left join users u on u.id = l.user_id where l.branch_id in (${user.branch_id || '0'}${isChain(user) ? ',0' : ''}${isChain(user) ? ',' + activeBranches().map(b => b.id).join(',') : ''}) order by l.id desc limit 50`).map(l => ({ ...l, branch: l.branch_id ? nameOf(l.branch_id) : 'Quỹ TK chi tiêu' })) };
+    return { can_edit: isChain(user), rows, fund, log: q(`select l.*, u.name by_name from opening_log l left join users u on u.id = l.user_id where l.branch_id in (${inList(isChain(user) ? [0, ...vis] : vis)}) order by l.id desc limit 50`).map(l => ({ ...l, branch: l.branch_id ? nameOf(l.branch_id) : 'Quỹ TK chi tiêu' })) };
   });
   R('POST', '/api/opening', ({ user, body }) => {
     if (!isChain(user)) throw bad('Chỉ quản lý chuỗi được nhập và sửa số dư đầu kỳ', 403);
@@ -170,6 +180,17 @@ export function createApp({ dbPath = ':memory:', demo = false, seed, syncSecret 
       run('insert into opening_log (branch_id, at, user_id, old_start, old_cash, old_bank, new_start, new_cash, new_bank, reason) values (?,?,?,?,?,?,?,?,?,?)', b, at, user.id, old?.start_date ?? null, old?.cash ?? null, old?.bank ?? null, start, cash, bank, reason); return { ok: true }; });
   });
 
+  // TỔNG quyết định mỗi Kế Toán được xem và nhập tài chính của những chi nhánh nào (kể cả Kho Tổng)
+  const tongOnly = u => { if (!isChain(u)) throw bad('Chỉ quản lý chuỗi (TỔNG) phân quyền cho Kế Toán', 403); };
+  R('GET', '/api/grants', ({ user }) => { tongOnly(user);
+    return { branches: activeBranches(), accountants: q("select id, username, name, active from users where role = 'ketoan' order by name").map(a => ({ ...a, branch_ids: q('select branch_id from grants where user_id = ?', a.id).map(r => r.branch_id) })) };
+  });
+  R('POST', '/api/grants', ({ user, body }) => { tongOnly(user);
+    const uid = int(body.user_id, 'tài khoản', { min: 1 }); if (!q1("select 1 from users where id = ? and role = 'ketoan'", uid)) throw bad('Không phải tài khoản Kế Toán', 404);
+    const ids = [...new Set((Array.isArray(body.branch_ids) ? body.branch_ids : []).map(Number))], ok = activeBranches().map(b => b.id); if (ids.some(i => !ok.includes(i))) throw bad('Chi nhánh không hợp lệ');
+    tx(() => { run('delete from grants where user_id = ?', uid); for (const i of ids) run('insert into grants (user_id, branch_id) values (?, ?)', uid, i); }); return { ok: true };
+  });
+
   // ---------- nhận chi nhánh + tài khoản từ KẺNG BBQ TỔNG ----------
   function sync(body) {
     const branches = (Array.isArray(body.branches) ? body.branches : []).map(b => ({ id: int(b.id, 'chi nhánh', { min: 1 }), name: str(b.name, 'tên chi nhánh', 80), address: str(b.address, 'địa chỉ', 200, false), active: b.active !== false ? 1 : 0 })), a = body.account;
@@ -178,7 +199,7 @@ export function createApp({ dbPath = ':memory:', demo = false, seed, syncSecret 
       if (a) {
         const username = str(a.username, 'tên đăng nhập', 30).toLowerCase(); if (!USERNAME.test(username)) throw bad('Tên đăng nhập 3 đến 30 ký tự, chỉ gồm chữ không dấu, số, . _ -');
         const bid = a.branch_id ? int(a.branch_id, 'chi nhánh', { min: 1 }) : null; if (bid && !q1('select 1 from branches where id = ?', bid)) throw bad('Chi nhánh chưa có ở TÀI CHÍNH');
-        const role = ROLES.includes(a.role) ? a.role : 'quanly'; if (!bid && role !== 'quanly') throw bad('Leader phải thuộc một chi nhánh');
+        const role = ROLES.includes(a.role) ? a.role : 'quanly'; if (!bid && role === 'leader') throw bad('Leader phải thuộc một chi nhánh');
         const name = str(a.name, 'họ tên', 80), old = q1('select * from users where username = ?', username), active = a.active === false ? 0 : 1;
         if (old) {
           run('update users set name = ?, branch_id = ?, role = ?, active = ? where id = ?', name, bid, role, active, old.id);
@@ -190,7 +211,7 @@ export function createApp({ dbPath = ':memory:', demo = false, seed, syncSecret 
     return { ok: true };
   }
 
-  const MIME = { '.html': 'text/html; charset=utf-8', '.js': 'text/javascript; charset=utf-8', '.css': 'text/css; charset=utf-8', '.png': 'image/png', '.woff2': 'font/woff2', '.svg': 'image/svg+xml', '.ico': 'image/x-icon' };
+  const MIME = { '.html': 'text/html; charset=utf-8', '.js': 'text/javascript; charset=utf-8', '.css': 'text/css; charset=utf-8', '.png': 'image/png', '.webmanifest': 'application/manifest+json', '.woff2': 'font/woff2', '.svg': 'image/svg+xml', '.ico': 'image/x-icon' };
   const server = http.createServer(async (req, res) => {
     const url = new URL(req.url, 'http://x');
     const send = (status, data) => { res.writeHead(status, { 'Content-Type': 'application/json; charset=utf-8', 'Cache-Control': 'no-store' }); res.end(JSON.stringify(data)); };
@@ -233,7 +254,7 @@ if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.me
   const demo = process.argv.includes('--demo'), port = Number(process.env.PORT) || (demo ? 3601 : 3611);
   let dbPath = ':memory:'; if (!demo) { fs.mkdirSync(path.join(ROOT, 'data'), { recursive: true }); dbPath = path.join(ROOT, 'data', 'taichinh.db'); }
   const { seedDemo } = demo ? await import('./demo-data.js') : {};
-  const { server, firstAdminNote } = createApp({ dbPath, demo, seed: demo ? seedDemo : undefined, syncSecret: process.env.SYNC_SECRET || (demo ? 'demo-sync-secret' : ''), khoUrl: process.env.KIEMKHO_URL || (demo ? 'http://localhost:3501' : 'http://localhost:3511') });
+  const { server, firstAdminNote } = createApp({ dbPath, demo, seed: demo ? seedDemo : undefined, syncSecret: process.env.SYNC_SECRET || (demo ? 'demo-sync-secret' : ''), khoUrl: process.env.KIEMKHO_URL || (demo ? 'http://localhost:3501' : 'http://localhost:3511'), khoTongUrl: process.env.KHOTONG_URL || 'http://localhost:3100' });
   if (firstAdminNote) { fs.writeFileSync(path.join(ROOT, 'data', 'MAT-KHAU-QUAN-LY.txt'), `Tài khoản: admin (TỔNG, xem tất cả chi nhánh)\nMật khẩu: ${firstAdminNote}\nĐăng nhập xong hãy đổi mật khẩu rồi xóa file này.\n`); console.log('Lần chạy đầu: mật khẩu admin nằm trong data/MAT-KHAU-QUAN-LY.txt'); }
   server.listen(port, () => console.log(`TÀI CHÍNH${demo ? ' (DEMO)' : ''}: http://localhost:${port}`));
 }

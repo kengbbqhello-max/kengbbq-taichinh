@@ -4,13 +4,15 @@ import { createCloudApp } from './cloud-env.js';
 import { signSso } from '../sso.js';
 
 // KIỂM KHO CN giả: trả bảng "Theo chi nhánh" đúng định dạng của /internal/summary.
-const fakeKho = (rows, ok = true) => async () => ok ? { ok: true, json: async () => ({ tables: [{ title: 'Theo chi nhánh', rows }] }) } : { ok: false, status: 500, json: async () => ({ error: 'hỏng' }) };
+// Kho Tổng giả (http://kt): doanh thu 4tr, lãi gộp 1tr → giá vốn 3tr; hủy 100k; tồn 5tr.
+const TONG = { kpis: [{ label: 'Doanh thu (7 ngày)', value: 4000000 }, { label: 'Lợi nhuận gộp (7 ngày)', value: 1000000 }, { label: 'Giá trị tồn kho', value: 5000000 }, { label: 'Giá trị hủy (7 ngày)', value: 100000 }] };
+const fakeKho = (rows, ok = true) => async url => String(url).startsWith('http://kt') ? { ok: true, json: async () => TONG } : ok ? { ok: true, json: async () => ({ tables: [{ title: 'Theo chi nhánh', rows }] }) } : { ok: false, status: 500, json: async () => ({ error: 'hỏng' }) };
 const KHO = [['Q1', 'Đã chốt', { v: 50000 }, { v: 3000000 }, { v: 8000000 }], ['Q3', 'Đã chốt', { v: 0 }, { v: 1000000 }, { v: 2000000 }]];
 
 async function boot(fetchFn = fakeKho(KHO)) {
-  const { server, db } = await createCloudApp({ syncSecret: 's', fetchFn, seed: async ({ run, hashPw }) => {
+  const { server, db } = await createCloudApp({ syncSecret: 's', fetchFn, khoTongUrl: 'http://kt', seed: async ({ run, hashPw }) => {
     await run("insert into tc_branches (id, name) values (1, 'Q1'), (2, 'Q3')"); const pw = await hashPw('demo1234');
-    for (const [u, r, b] of [['ql1', 'quanly', 1], ['lead1', 'leader', 1], ['ql2', 'quanly', 2]]) await run('insert into tc_users (username, name, role, pass, branch_id) values (?,?,?,?,?)', u, u, r, pw, b);
+    for (const [u, r, b] of [['ql1', 'quanly', 1], ['lead1', 'leader', 1], ['ql2', 'quanly', 2], ['kt1', 'ketoan', null]]) await run('insert into tc_users (username, name, role, pass, branch_id) values (?,?,?,?,?)', u, u, r, pw, b);
   } });
   await new Promise(r => server.listen(0, r)); const base = `http://localhost:${server.address().port}`;
   const as = async (u, branch) => { const res = await fetch(base + '/api/auth/login', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ username: u, password: 'demo1234' }) }); const cookie = res.headers.get('set-cookie').split(';')[0];
@@ -28,7 +30,8 @@ test('báo cáo: lãi gộp = doanh thu − giá vốn kiểm kho; lãi ròng tr
   await ql1('POST', '/api/costs', { date: today(), cat: 'Mua hàng nhập kho', amount: 900000, method: 'chuyenkhoan' });
   const r = (await admin('GET', '/api/report?period=7')).data, q1 = r.cols.find(c => c.name === 'Q1');
   assert.equal(q1.revenue, 10000000); assert.equal(q1.gross, 10000000 - 3050000); assert.equal(q1.op_total, 2000000); assert.equal(q1.net, 10000000 - 3050000 - 2000000); assert.equal(q1.purchases, 900000);
-  assert.equal(r.total.revenue, 15000000); assert.equal(r.total.cogs, 3050000 + 1000000); assert.equal(r.total.stock, 10000000);
+  assert.equal(r.total.revenue, 15000000); assert.equal(r.total.cogs, 3050000 + 1000000 + 3100000); assert.equal(r.total.stock, 10000000 + 5000000);
+  const kt = r.cols.find(c => c.name === 'Kho Tổng'); assert.equal(kt.cogs_used, 3000000); assert.equal(kt.cogs_waste, 100000); assert.equal(kt.stock, 5000000); // lấy từ Kho Tổng
   assert.equal(r.total.rev_cash, 5000000); assert.equal(r.total.out_cash, 2000000); assert.equal(r.total.out_bank, 900000);
   assert.equal((await ql1('GET', '/api/report?period=7')).data.cols.length, 1); // quản lý chỉ thấy chi nhánh mình
   close();
@@ -110,5 +113,23 @@ test('số dư đầu kỳ: chỉ tổng nhập/sửa, tính từ ngày bắt đ
   r = (await ql1('GET', '/api/report?period=7')).data; assert.equal(r.assets.cash, 5500000 + 1000000 - 400000);
   const adj = r.adjustments.filter(a => a.branch === 'Q1'); assert.equal(adj.length, 2); assert.equal(adj[0].old_cash, 5000000); assert.equal(adj[0].new_cash, 5500000); assert.equal(adj[0].reason, 'Đếm lại két');
   assert.equal((await ql1('GET', '/api/opening')).data.can_edit, false);
+  close();
+});
+
+test('Kế Toán: chỉ thấy và nhập chi nhánh TỔNG cấp (gồm Kho Tổng), không sửa số dư đầu kỳ, không phân quyền', async () => {
+  const { as, close } = await boot(); const kt = await as('kt1'), admin = await as('admin'), t = today(); let g = (await admin('GET', '/api/grants')).data;
+  const kho = g.branches.find(b => b.name === 'Kho Tổng'), u = g.accountants.find(a => a.username === 'kt1'); assert.ok(kho && u && !u.branch_ids.length);
+  assert.equal((await kt('GET', '/api/report?period=7')).data.cols.length, 0); // chưa được cấp thì không thấy gì
+  assert.equal((await kt('POST', '/api/revenue', { branch_id: kho.id, date: t, cash: 1, transfer: 0 })).status, 403);
+  assert.equal((await kt('POST', '/api/grants', { user_id: u.id, branch_ids: [kho.id] })).status, 403); // kế toán không tự phân quyền
+  assert.equal((await admin('POST', '/api/grants', { user_id: u.id, branch_ids: [kho.id, 1] })).status, 200);
+  assert.equal((await kt('POST', '/api/revenue', { branch_id: kho.id, date: t, cash: 700000, transfer: 300000 })).status, 200);
+  assert.equal((await kt('POST', '/api/costs', { branch_id: 1, date: t, cat: 'Điện nước', amount: 100000, method: 'tienmat' })).status, 200);
+  assert.equal((await kt('POST', '/api/revenue', { branch_id: 2, date: t, cash: 1, transfer: 0 })).status, 403); // Q3 chưa cấp
+  const r = (await kt('GET', '/api/report?period=7')).data; assert.deepEqual(r.cols.map(c => c.name).sort(), ['Kho Tổng', 'Kẻng Q1'.replace('Kẻng ', '')].sort()); assert.equal(r.cols.find(c => c.name === 'Kho Tổng').revenue, 1000000);
+  assert.equal((await kt('POST', '/api/opening', { branch_id: kho.id, start_date: t, cash: 1, bank: 1 })).status, 403); // không sửa số dư đầu kỳ
+  assert.equal((await admin('POST', '/api/opening', { branch_id: kho.id, start_date: t, cash: 2000000, bank: 8000000 })).status, 200);
+  const o = (await kt('GET', '/api/opening')).data; assert.equal(o.can_edit, false); assert.equal(o.rows.length, 2);
+  await admin('POST', '/api/grants', { user_id: u.id, branch_ids: [1] }); assert.equal((await kt('GET', '/api/report?period=7')).data.cols.length, 1); // thu quyền thì mất ngay
   close();
 });

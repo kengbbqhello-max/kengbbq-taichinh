@@ -9,7 +9,7 @@ import { createApp } from '../src/cloud/app.js';
 export async function newPg() {
   const pg = new PGlite({ extensions: { pgcrypto }, parsers: pgliteParsers });
   await pg.exec('create schema extensions; set search_path = public, extensions;');
-  for (const f of ['01-tao-bang-tc.sql', '02-so-du-dau-ky.sql']) await pg.exec(readFileSync(new URL('../supabase/' + f, import.meta.url), 'utf8'));
+  for (const f of ['01-tao-bang-tc.sql', '02-so-du-dau-ky.sql', '03-ke-toan-kho-tong.sql']) await pg.exec(readFileSync(new URL('../supabase/' + f, import.meta.url), 'utf8'));
   return pg;
 }
 export const toHttp = (app, db) => http.createServer(async (req, res) => {
@@ -19,8 +19,8 @@ export const toHttp = (app, db) => http.createServer(async (req, res) => {
   res.writeHead(r.status, headers); res.end(Buffer.from(await r.arrayBuffer()));
 });
 // seed: hàm async nhận { run, q, q1, hashPw, addDays, today }. Luôn có tài khoản admin (TỔNG, demo1234) như bản chạy trên máy.
-export async function createCloudApp({ seed, demo = true, syncSecret = '', khoUrl, fetchFn } = {}) {
-  const pg = await newPg(), db = wrapPglite(pg), app = createApp({ demo, syncSecret, khoUrl, fetchFn });
+export async function createCloudApp({ seed, demo = true, syncSecret = '', khoUrl, khoTongUrl, fetchFn } = {}) {
+  const pg = await newPg(), db = wrapPglite(pg), app = createApp({ demo, syncSecret, khoUrl, khoTongUrl, fetchFn });
   await app.withDb(db, async () => {
     const { run, hashPw } = app.tools;
     await run("insert into tc_users (username, name, role, pass) values ('admin', 'Quản lý chuỗi', 'quanly', ?)", await hashPw('demo1234'));
