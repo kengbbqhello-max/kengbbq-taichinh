@@ -28,7 +28,7 @@ const BACK_DAYS = 62; // chỉ cho nhập lùi tối đa ~2 tháng, tránh sửa
 export function createApp({ demo = false, syncSecret = '', khoUrl = 'https://kengbbq-kiemkho.pages.dev', fetchFn } = {}) {
   const als = new AsyncLocalStorage(), cur = () => als.getStore().db;
   const q = (sql, ...a) => cur().all(sql, ...a), q1 = (sql, ...a) => cur().get(sql, ...a);
-  const ID_TABLES = new Set(['tc_users', 'tc_revenue', 'tc_expenses', 'tc_fund']);
+  const ID_TABLES = new Set(['tc_users', 'tc_revenue', 'tc_expenses', 'tc_fund', 'tc_opening_log']);
   const run = async (sql, ...a) => { // giống SQLite: trả { lastInsertRowid, changes }
     const m = /^\s*insert\s+into\s+(\w+)/i.exec(sql);
     if (m && ID_TABLES.has(m[1]) && !/on conflict/i.test(sql)) return { lastInsertRowid: await cur().insert(sql, ...a), changes: 1 };
@@ -55,7 +55,8 @@ export function createApp({ demo = false, syncSecret = '', khoUrl = 'https://ken
   };
   const writeBranch = async user => { if (!user.branch_id || !await q1('select 1 from tc_branches where id = ? and active = 1', user.branch_id)) throw bad('Tài khoản tổng chỉ xem, hãy đăng nhập tài khoản của chi nhánh để nhập', 403); return user.branch_id; };
   const inList = ids => ids.length ? ids.join(',') : '0';
-  const okDate = v => { const d = date(v), t = todayStr(); if (d > t) throw bad('Không nhập được ngày trong tương lai'); if (d < addDays(t, -BACK_DAYS)) throw bad(`Chỉ nhập lùi tối đa ${BACK_DAYS} ngày`); return d; };
+  const okDate = async (v, branch = 0, fund = false) => { const d = date(v), t = todayStr();
+    for (const id of [branch, fund ? 0 : -1]) { const st = id >= 0 && (await q1('select start_date s from tc_opening where branch_id = ?', id))?.s; if (st && d < st) throw bad(`${id ? 'Chi nhánh' : 'Tài khoản chi tiêu'} bắt đầu ghi sổ từ ${st}, không nhập ngày trước đó (đã nằm trong số dư đầu kỳ)`); } if (d > t) throw bad('Không nhập được ngày trong tương lai'); if (d < addDays(t, -BACK_DAYS)) throw bad(`Chỉ nhập lùi tối đa ${BACK_DAYS} ngày`); return d; };
   const kho = days => fetchKho(khoUrl, syncSecret, days, fetchFn);
   const nameOf = async id => (await q1('select name from tc_branches where id = ?', id))?.name || '';
 
@@ -88,7 +89,7 @@ export function createApp({ demo = false, syncSecret = '', khoUrl = 'https://ken
     return await amap(await q(`select r.*, u.name by_name from tc_revenue r left join tc_users u on u.id = r.user_id where r.branch_id in (${inList(ids)}) and r.date between ? and ? order by r.date desc, r.branch_id limit 400`, from, to), async r => ({ ...r, branch: await nameOf(r.branch_id), total: r.cash + r.transfer }));
   });
   R('POST', '/api/revenue', async ({ user, body }) => {
-    needMgr(user); const b = await writeBranch(user), d = okDate(body.date), cash = money(body.cash, 'tiền mặt'), transfer = money(body.transfer, 'chuyển khoản');
+    needMgr(user); const b = await writeBranch(user), d = await okDate(body.date, b), cash = money(body.cash, 'tiền mặt'), transfer = money(body.transfer, 'chuyển khoản');
     await run(`insert into tc_revenue (branch_id, date, cash, transfer, note, user_id, created_at) values (?,?,?,?,?,?,?) on conflict(branch_id, date) do update set cash = excluded.cash, transfer = excluded.transfer, note = excluded.note, user_id = excluded.user_id, created_at = excluded.created_at`,
       b, d, cash, transfer, str(body.note, 'ghi chú', 300, false), user.id, now().toISOString()); return { ok: true };
   });
@@ -102,7 +103,7 @@ export function createApp({ demo = false, syncSecret = '', khoUrl = 'https://ken
   });
   // Chi tiêu (quản lý chi nhánh, leader): luôn là chi phí mua hàng, luôn trừ vào TK chi tiêu dùng chung.
   R('POST', '/api/expenses', async ({ user, body }) => {
-    const b = await writeBranch(user), d = okDate(body.date), cat = body.cat ? str(body.cat, 'phân loại') : KHO, amount = money(body.amount, 'số tiền', 1);
+    const b = await writeBranch(user), d = await okDate(body.date, b, true), cat = body.cat ? str(body.cat, 'phân loại') : KHO, amount = money(body.amount, 'số tiền', 1);
     return await tx(async () => { const bal = await fundBalance(q); if (amount > bal) throw bad(`Tài khoản chi tiêu chỉ còn ${bal.toLocaleString('vi-VN')} ₫, không đủ để chi`, 409);
       if (!CHITIEU_CATS.includes(cat)) throw bad('Phân loại chi tiêu không hợp lệ');
       return { id: Number((await run('insert into tc_expenses (branch_id, date, cat, amount, method, note, user_id, created_at) values (?,?,?,?,?,?,?,?)', b, d, cat, amount, 'tkchitieu', str(body.note, 'ghi chú', 300, false), user.id, now().toISOString())).lastInsertRowid) }; });
@@ -110,7 +111,7 @@ export function createApp({ demo = false, syncSecret = '', khoUrl = 'https://ken
   // Chi phí (chỉ quản lý chi nhánh và quản lý chuỗi): trừ thẳng vào tổng tiền quán (tiền mặt hoặc ngân hàng), gồm chi phí mua hàng (biến đổi) và chi phí vận hành.
   R('POST', '/api/costs', async ({ user, body }) => {
     needMgr(user); const b = isChain(user) ? int(body.branch_id, 'chi nhánh', { min: 1 }) : await writeBranch(user); if (!await q1('select 1 from tc_branches where id = ? and active = 1', b)) throw bad('Chi nhánh không hợp lệ');
-    const d = okDate(body.date), cat = str(body.cat, 'khoản chi'), method = str(body.method, 'hình thức'), amount = money(body.amount, 'số tiền', 1);
+    const d = await okDate(body.date, b), cat = str(body.cat, 'khoản chi'), method = str(body.method, 'hình thức'), amount = money(body.amount, 'số tiền', 1);
     if (!CATS.includes(cat) || cat === NAP) throw bad('Khoản chi không hợp lệ (Nạp tiền chi tiêu nhập ở mục Chi tiêu)'); if (method !== 'tienmat' && method !== 'chuyenkhoan') throw bad('Chi phí trả bằng tiền mặt hoặc chuyển khoản');
     return { id: Number((await run('insert into tc_expenses (branch_id, date, cat, amount, method, note, user_id, created_at) values (?,?,?,?,?,?,?,?)', b, d, cat, amount, method, str(body.note, 'ghi chú', 300, false), user.id, now().toISOString())).lastInsertRowid) };
   });
@@ -134,7 +135,7 @@ export function createApp({ demo = false, syncSecret = '', khoUrl = 'https://ken
   });
   R('POST', '/api/fund/nap', async ({ user, body }) => { // nạp: trừ ngân hàng của quán (ghi chi phí chuyển khoản cho một chi nhánh) và cộng vào quỹ chi tiêu
     needMgr(user); const b = isChain(user) ? int(body.branch_id, 'chi nhánh', { min: 1 }) : await writeBranch(user); if (!await q1('select 1 from tc_branches where id = ? and active = 1', b)) throw bad('Chi nhánh không hợp lệ');
-    const d = okDate(body.date), amount = money(body.amount, 'số tiền', 1), note = str(body.note, 'ghi chú', 300, false), at = now().toISOString();
+    const d = await okDate(body.date, b, true), amount = money(body.amount, 'số tiền', 1), note = str(body.note, 'ghi chú', 300, false), at = now().toISOString();
     return await tx(async () => { const e = Number((await run('insert into tc_expenses (branch_id, date, cat, amount, method, note, user_id, created_at) values (?,?,?,?,?,?,?,?)', b, d, NAP, amount, 'chuyenkhoan', note, user.id, at)).lastInsertRowid);
       return { id: Number((await run('insert into tc_fund (date, amount, note, user_id, created_at, exp_id) values (?,?,?,?,?,?)', d, amount, note, user.id, at, e)).lastInsertRowid) }; });
   });
@@ -142,6 +143,22 @@ export function createApp({ demo = false, syncSecret = '', khoUrl = 'https://ken
     const f = await q1('select * from tc_fund where id = ?', int(params.id, 'dòng', { min: 1 })); if (!f) throw bad('Không tìm thấy', 404); if (!isChain(user) && f.user_id !== user.id) throw bad('Chỉ xóa được lần nạp do mình nhập', 403);
     if (await fundBalance(q) - f.amount < 0) throw bad('Xóa lần nạp này thì tài khoản chi tiêu bị âm vì đã chi hết, hãy xóa các khoản chi trước', 409);
     await tx(async () => { await run('delete from tc_fund where id = ?', f.id); if (f.exp_id) await run('delete from tc_expenses where id = ?', f.exp_id); }); return { ok: true }; });
+
+  // số dư đầu kỳ: mọi quản lý xem được (chi nhánh mình), chỉ quản lý chuỗi (TỔNG) nhập và sửa; mỗi lần sửa ghi lại số cũ, số mới, người sửa, lý do
+  R('GET', '/api/opening', async ({ user }) => { needMgr(user);
+    const rows = await amap((await activeBranches()).filter(b => !user.branch_id || b.id === user.branch_id), async b => ({ id: b.id, name: b.name, ...(await q1('select start_date, cash, bank from tc_opening where branch_id = ?', b.id) || { start_date: '', cash: 0, bank: 0 }) }));
+    const fund = isChain(user) ? await q1('select start_date, bank from tc_opening where branch_id = 0') || { start_date: '', bank: 0 } : null;
+    return { can_edit: isChain(user), rows, fund, log: await amap(await q(`select l.*, u.name by_name from tc_opening_log l left join tc_users u on u.id = l.user_id where l.branch_id in (${user.branch_id || '0'}${isChain(user) ? ',0' : ''}${isChain(user) ? ',' + (await activeBranches()).map(b => b.id).join(',') : ''}) order by l.id desc limit 50`), async l => ({ ...l, branch: l.branch_id ? await nameOf(l.branch_id) : 'Quỹ TK chi tiêu' })) };
+  });
+  R('POST', '/api/opening', async ({ user, body }) => {
+    if (!isChain(user)) throw bad('Chỉ quản lý chuỗi được nhập và sửa số dư đầu kỳ', 403);
+    const b = int(body.branch_id, 'chi nhánh', { min: 0 }); if (b && !await q1('select 1 from tc_branches where id = ? and active = 1', b)) throw bad('Chi nhánh không hợp lệ');
+    const start = date(body.start_date, 'ngày bắt đầu'); if (start > todayStr()) throw bad('Ngày bắt đầu không được ở tương lai');
+    const cash = b ? money(body.cash, 'tiền mặt') : 0, bank = money(body.bank, b ? 'tiền ngân hàng' : 'số dư quỹ'), old = await q1('select * from tc_opening where branch_id = ?', b), reason = str(body.reason, 'lý do', 300, !!old);
+    return await tx(async () => { const at = now().toISOString();
+      await run('insert into tc_opening (branch_id, start_date, cash, bank, user_id, created_at) values (?,?,?,?,?,?) on conflict(branch_id) do update set start_date = excluded.start_date, cash = excluded.cash, bank = excluded.bank, user_id = excluded.user_id, created_at = excluded.created_at', b, start, cash, bank, user.id, at);
+      await run('insert into tc_opening_log (branch_id, at, user_id, old_start, old_cash, old_bank, new_start, new_cash, new_bank, reason) values (?,?,?,?,?,?,?,?,?,?)', b, at, user.id, old?.start_date ?? null, old?.cash ?? null, old?.bank ?? null, start, cash, bank, reason); return { ok: true }; });
+  });
 
   // ---------- nhận chi nhánh + tài khoản từ KẺNG BBQ TỔNG ----------
   async function sync(body) {

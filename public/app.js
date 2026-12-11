@@ -152,7 +152,7 @@ function matrix(t, r) {
     row('Giá vốn hàng bán (theo kiểm kho)', c => c.cogs), row('Xuất dùng', c => c.cogs_used, 'sub'), row('Hàng hủy đã duyệt', c => c.cogs_waste, 'sub'), row('LÃI GỘP', c => c.gross, 'sum'), row('Biên lãi gộp', c => c.gross_pct, 'pct'),
     row('Chi phí mua hàng (biến đổi)', c => c.mua_total), ...subs(me.chitieu.slice(1)), row('Chi phí vận hành', c => c.van_total), ...subs(me.op), row('Tổng chi phí', c => c.op_total, 'sum'),
     row('LÃI RÒNG', c => c.net, 'sum'), row('Biên lãi ròng', c => c.net_pct, 'pct'), row('Theo dõi: Mua hàng nhập kho (không trừ vào lãi, giá vốn đã tính theo kiểm kho)', c => c.purchases, 'sub')] };
-  if (t === 'dongtien') return { cols, rows: [row('Thu tiền mặt', c => c.rev_cash), row('Thu chuyển khoản', c => c.rev_transfer), row('TỔNG THU', c => c.revenue, 'sum'), row('Chi tiền mặt', c => c.out_cash), row('Chi chuyển khoản (gồm nạp tiền chi tiêu)', c => c.out_bank),
+  if (t === 'dongtien') return { cols, rows: [row('Số dư đầu kỳ ghi sổ (tiền mặt + ngân hàng, nếu đã nhập)', c => c.open_cash + c.open_bank, 'sub'), row('Thu tiền mặt', c => c.rev_cash), row('Thu chuyển khoản', c => c.rev_transfer), row('TỔNG THU', c => c.revenue, 'sum'), row('Chi tiền mặt', c => c.out_cash), row('Chi chuyển khoản (gồm nạp tiền chi tiêu)', c => c.out_bank),
     row('TỔNG CHI', c => c.out_cash + c.out_bank, 'sum'), row('Trong đó: chi phí vận hành', c => c.van_total, 'sub'), row('Trong đó: chi phí mua hàng', c => c.out_cash + c.out_bank - c.van_total, 'sub'), row('Chênh lệch tiền mặt (thu − chi)', c => c.rev_cash - c.out_cash), row('Chênh lệch ngân hàng (thu − chi)', c => c.rev_transfer - c.out_bank),
     row('Theo dõi: chi từ TK chi tiêu (đã tính lúc nạp tiền)', c => c.out_fund, 'sub')] };
   return { cols, rows: [row('Trị giá tồn kho (giá nhập)', c => c.stock, 'sum'), row('Xuất dùng trong kỳ', c => c.cogs_used), row('Hàng hủy trong kỳ', c => c.cogs_waste)] };
@@ -167,7 +167,7 @@ async function baoCao(el) {
     : tab === 'dongtien' ? `<div class="card"><h2>${gi('cash')} Báo cáo dòng tiền</h2><p class="muted" style="margin-top:-4px">Theo ngày thực thu, thực chi. Tách tiền mặt, ngân hàng và tài khoản chi tiêu.</p>${table(m)}
       <ul class="list" style="margin-top:12px"><li><div><b>Đã nạp vào TK chi tiêu trong kỳ</b><div class="muted">trừ ngân hàng của quán, ghi là chi phí mua hàng</div></div><b>${vnd(r.fund.nap_period)}</b></li><li><div><b>Số dư TK chi tiêu hiện tại</b></div><b>${vnd(r.fund.balance)}</b></li></ul></div>`
     : `<div class="card"><h2>${gi('box')} Trị giá tồn kho (tự động theo kiểm kho chi nhánh)</h2>${table(m)}</div>
-      <div class="card"><h2>${gi('cash')} Tài sản ghi nhận</h2><p class="muted" style="margin-top:-4px">Tính từ khi bắt đầu ghi sổ trên TÀI CHÍNH (chưa có số dư đầu kỳ).</p><ul class="list">
+      <div class="card"><h2>${gi('cash')} Tài sản ghi nhận</h2><p class="muted" style="margin-top:-4px">Số dư đầu kỳ cộng các giao dịch từ ngày bắt đầu ghi sổ của từng chi nhánh${r.cols.some(c => !c.start_date) ? ' (chi nhánh chưa nhập số dư đầu kỳ thì tính từ 0)' : ''}.</p><ul class="list">
         <li class="sum"><div><b>Tổng tiền quán</b><div class="muted">tiền mặt + tiền ngân hàng, trừ dần theo chi phí</div></div><b>${v(a.cash + a.bank)}</b></li><li><div><b>Tiền mặt tại quán</b><div class="muted">thu tiền mặt − chi tiền mặt</div></div><b>${v(a.cash)}</b></li>
         <li><div><b>Tiền ngân hàng</b><div class="muted">thu chuyển khoản − chi chuyển khoản (gồm nạp tiền chi tiêu)</div></div><b>${v(a.bank)}</b></li>
         ${a.fund != null ? `<li><div><b>Tài khoản chi tiêu</b></div><b>${v(a.fund)}</b></li>` : ''}<li><div><b>Hàng tồn kho</b><div class="muted">theo giá nhập</div></div><b>${v(a.stock)}</b></li>
@@ -175,15 +175,36 @@ async function baoCao(el) {
         ${r.chain ? '' : '<p class="muted" style="margin:10px 0 0">Đang xem một chi nhánh: tài khoản chi tiêu là quỹ chung nên không tách theo chi nhánh. Chọn "Cả chuỗi" để xem đủ.</p>'}</div>`;
   el.innerHTML = `<div class="page-head"><div><h1>Báo cáo tài chính</h1><div class="upd">${dmyFull(r.from)} đến ${dmyFull(r.to)}</div></div><div class="row" style="flex:0 0 auto">${perSelect()}<button id="xl">${ic('save')} Xuất Excel</button></div></div>
     ${!r.kho_ok ? `<div class="notice bad">${ic('alert')} ${esc(r.kho_error)}. Các dòng cần kiểm kho hiện "Chưa có".</div>` : ''}
+    ${r.adjustments.length ? `<div class="card"><h2>${gi('alert')} Điều chỉnh số dư đầu kỳ</h2>${logHtml(r.adjustments)}</div>` : ''}
     <div class="tabs">${Object.entries(TABS).map(([k, l]) => `<button data-t="${k}" class="${k === tab ? 'on' : ''}">${l}</button>`).join('')}</div>${body}`;
   bindPer(el, () => baoCao(el));
   $$('[data-t]', el).forEach(b => b.onclick = () => { tab = b.dataset.t; baoCao(el); });
   $('#xl', el).onclick = () => xlsx(`bao-cao-${tab}-${r.from}_${r.to}.xlsx`, [sheet(TABS[tab].slice(0, 30), [['Chỉ tiêu', 'text'], ...m.cols.map(c => [c.name, 'money'])], m.rows.map(x => [x.label, ...x.vals.map(n => n ?? '')]))]);
 }
 
+// ================= SỐ DƯ ĐẦU KỲ (chỉ quản lý chuỗi nhập và sửa) =================
+const logHtml = log => log.length ? `<div class="table-wrap"><table><thead><tr><th>Lúc</th><th>Mục</th><th>Trước</th><th>Sau</th><th>Lý do</th><th>Người sửa</th></tr></thead><tbody>${log.map(l => {
+  const sd = (st, c, b, fund) => st == null ? '<span class="muted">chưa có</span>' : `từ ${dmyFull(st)} · ${fund ? '' : 'mặt ' + vnd(c) + ' · '}${fund ? 'quỹ ' : 'NH '}${vnd(b)}`;
+  return `<tr><td>${dmyFull(l.at.slice(0, 10))} ${hm(l.at)}</td><td>${esc(l.branch)}</td><td>${sd(l.old_start, l.old_cash, l.old_bank, !l.branch_id)}</td><td>${sd(l.new_start, l.new_cash, l.new_bank, !l.branch_id)}</td><td>${esc(l.reason || 'Nhập lần đầu')}</td><td>${esc(l.by_name || '')}</td></tr>`; }).join('')}</tbody></table></div>` : '<p class="empty">Chưa có lần nhập hay sửa nào.</p>';
+function openForm(row, fund, done) { // fund: quỹ TK chi tiêu (chỉ một số dư); ngược lại một chi nhánh (tiền mặt + ngân hàng)
+  const d = modal(`<h2>Số dư đầu kỳ: ${esc(fund ? 'Quỹ TK chi tiêu' : row.name)}</h2><form id="f"><div class="form-grid"><p><label for="s">Ngày bắt đầu ghi sổ</label><input id="s" type="date" value="${row.start_date || today()}" max="${today()}" required></p>
+    ${fund ? '' : mny('c', 'Tiền mặt tại quán (₫)')}${mny('b', fund ? 'Số dư quỹ chi tiêu (₫)' : 'Tiền ngân hàng của quán (₫)')}<p><label for="r">Lý do ${row.start_date ? '(bắt buộc khi sửa)' : '(không bắt buộc)'}</label><input id="r" maxlength="300" ${row.start_date ? 'required' : ''} placeholder="Ví dụ: đối chiếu sao kê ngân hàng"></p></div>
+    <p class="muted">Giao dịch trước ngày bắt đầu không nhập được nữa; từ ngày này trở đi số liệu cộng thêm vào số dư. Mỗi lần sửa được ghi lại và hiện ở báo cáo.</p><div class="row"><button type="button" data-close>Hủy</button><button class="primary">Lưu</button></div></form>`, 'dlg-sm');
+  const f = $('#f', d); bindMoney(f); if ($('#c', f)) $('#c', f).value = row.cash ? row.cash.toLocaleString('vi-VN') : ''; $('#b', f).value = row.bank ? row.bank.toLocaleString('vi-VN') : '';
+  f.onsubmit = safe(async e => { e.preventDefault(); await post('/api/opening', { branch_id: fund ? 0 : row.id, start_date: $('#s', f).value, cash: $('#c', f) ? mv($('#c', f)) : 0, bank: mv($('#b', f)), reason: $('#r', f).value }); d.close(); toast('Đã lưu số dư đầu kỳ'); done(); });
+}
+async function soDuDauKy(el) {
+  const d = await api('/api/opening'), rows = d.rows.map(x => ({ ...x, fund: false })), all = d.fund ? [...rows, { id: 0, name: 'Quỹ TK chi tiêu (chung cả chuỗi)', ...d.fund, cash: 0, fund: true }] : rows;
+  el.innerHTML = `<div class="page-head"><div><h1>Số dư đầu kỳ</h1><div class="upd">Số tiền có sẵn khi bắt đầu ghi sổ; từ ngày bắt đầu, giao dịch được cộng trừ tiếp vào đây. ${d.can_edit ? 'Chỉ quản lý chuỗi được nhập và sửa.' : 'Chỉ quản lý chuỗi được sửa.'}</div></div></div>
+    <div class="card"><div class="table-wrap"><table><thead><tr><th>Mục</th><th>Bắt đầu ghi sổ</th><th class="num">Tiền mặt</th><th class="num">Ngân hàng / quỹ</th><th></th></tr></thead><tbody>${all.map(x => `<tr><td>${esc(x.name)}</td><td>${x.start_date ? dmyFull(x.start_date) : '<span class="badge warn">Chưa nhập</span>'}</td><td class="num">${x.fund ? '' : vnd(x.cash)}</td><td class="num"><b>${vnd(x.bank)}</b></td>
+      <td>${d.can_edit ? `<button data-e="${x.id}">${x.start_date ? 'Sửa' : 'Nhập'}</button>` : ''}</td></tr>`).join('')}</tbody></table></div></div>
+    <div class="card"><h2>${gi('table')} Lịch sử nhập và sửa</h2>${logHtml(d.log)}</div>`;
+  $$('[data-e]', el).forEach(b => b.onclick = () => { const x = all.find(y => String(y.id) === b.dataset.e); openForm(x, x.fund, () => soDuDauKy(el)); });
+}
+
 // ================= KHUNG TRANG, ĐĂNG NHẬP =================
 const ITEMS = [{ id: 'tong-quan', label: 'Tổng quan', icon: 'chart', fn: tongQuan, mgr: true }, { id: 'doanh-thu', label: 'Doanh thu', icon: 'cash', fn: doanhThu, mgr: true }, { id: 'chi-phi', label: 'Chi phí', icon: 'receipt', fn: chiPhi, mgr: true },
-  { id: 'chi-tieu', label: 'Chi tiêu', icon: 'cart', fn: chiTieu }, { id: 'bao-cao', label: 'Báo cáo', icon: 'table', fn: baoCao, mgr: true }];
+  { id: 'chi-tieu', label: 'Chi tiêu', icon: 'cart', fn: chiTieu }, { id: 'bao-cao', label: 'Báo cáo', icon: 'table', fn: baoCao, mgr: true }, { id: 'so-du', label: 'Số dư đầu kỳ', icon: 'wallet', fn: soDuDauKy, mgr: true }];
 
 async function boot() {
   let data; try { data = await api('/api/auth/me'); } catch { return renderAuth((await api('/api/auth/hint').catch(() => ({}))).hint); }

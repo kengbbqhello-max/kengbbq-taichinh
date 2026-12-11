@@ -17,6 +17,7 @@ async function boot(fetchFn = fakeKho(KHO)) {
     return async (m, p, body) => { const r = await fetch(base + p, { method: m, headers: { 'Content-Type': 'application/json', cookie, ...(branch ? { 'x-branch': branch } : {}) }, body: body ? JSON.stringify(body) : undefined }); return { status: r.status, data: await r.json() }; }; };
   return { as, base, close: () => { server.closeAllConnections(); server.close(); db.close(); } };
 }
+const addD = (d, n) => new Date(Date.parse(d + 'T00:00:00Z') + n * 86400e3).toISOString().slice(0, 10);
 const today = () => new Date(Date.now() + 7 * 3600e3).toISOString().slice(0, 10);
 
 test('báo cáo: lãi gộp = doanh thu − giá vốn kiểm kho; lãi ròng trừ chi phí vận hành, mua hàng nhập kho không tính chi phí', async () => {
@@ -90,5 +91,24 @@ test('cổng nội bộ: cần SYNC_SECRET; sync tạo tài khoản; summary đ�
   const sso = async code => fetch(base + '/sso?code=' + code, { redirect: 'manual' }), code = signSso('s', 'taichinh');
   const go = await sso(code); assert.equal(go.status, 302); assert.match(go.headers.get('set-cookie'), /sid_tc=/); assert.equal((await sso(code)).status, 403); // mã chỉ dùng một lần
   assert.equal((await sso(signSso('s', 'kiemkho'))).status, 403); // sai trang
+  close();
+});
+
+test('số dư đầu kỳ: chỉ tổng nhập/sửa, tính từ ngày bắt đầu, chặn ngày trước, sửa có lịch sử và hiện ở báo cáo', async () => {
+  const { as, close } = await boot(); const ql1 = await as('ql1'), admin = await as('admin'), lead1 = await as('lead1'), t = today();
+  await ql1('POST', '/api/revenue', { date: addD(t, -3), cash: 1000000, transfer: 2000000 }); // trước ngày bắt đầu: bị bỏ khỏi sổ khi đã đặt số dư
+  assert.equal((await ql1('POST', '/api/opening', { branch_id: 1, start_date: t, cash: 1, bank: 1 })).status, 403); // quản lý chi nhánh không sửa được
+  assert.equal((await lead1('GET', '/api/opening')).status, 403);
+  assert.equal((await admin('POST', '/api/opening', { branch_id: 1, start_date: t, cash: 5000000, bank: 20000000 })).status, 200);
+  assert.equal((await admin('POST', '/api/opening', { branch_id: 0, start_date: t, bank: 3000000 })).status, 200); // quỹ TK chi tiêu
+  assert.equal((await ql1('POST', '/api/revenue', { date: addD(t, -1), cash: 1, transfer: 0 })).status, 400); // trước ngày bắt đầu
+  await ql1('POST', '/api/revenue', { date: t, cash: 1000000, transfer: 2000000 }); await ql1('POST', '/api/costs', { date: t, cat: 'Điện nước', amount: 400000, method: 'tienmat' });
+  let r = (await admin('GET', '/api/report?period=7')).data, c1 = r.cols.find(c => c.name === 'Q1');
+  assert.equal(c1.revenue, 3000000); assert.equal(r.assets.cash, 5000000 + 1000000 - 400000); assert.equal(r.assets.bank, 20000000 + 2000000); assert.equal(r.fund.balance, 3000000);
+  assert.equal((await admin('POST', '/api/opening', { branch_id: 1, start_date: t, cash: 5500000, bank: 20000000 })).status, 400); // sửa phải có lý do
+  assert.equal((await admin('POST', '/api/opening', { branch_id: 1, start_date: t, cash: 5500000, bank: 20000000, reason: 'Đếm lại két' })).status, 200);
+  r = (await ql1('GET', '/api/report?period=7')).data; assert.equal(r.assets.cash, 5500000 + 1000000 - 400000);
+  const adj = r.adjustments.filter(a => a.branch === 'Q1'); assert.equal(adj.length, 2); assert.equal(adj[0].old_cash, 5000000); assert.equal(adj[0].new_cash, 5500000); assert.equal(adj[0].reason, 'Đếm lại két');
+  assert.equal((await ql1('GET', '/api/opening')).data.can_edit, false);
   close();
 });

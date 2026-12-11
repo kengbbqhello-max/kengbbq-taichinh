@@ -12,6 +12,8 @@ export const CATS = [...MUA_CATS, ...OP_CATS];
 export const METHODS = { tienmat: 'Tiền mặt', chuyenkhoan: 'Chuyển khoản', tkchitieu: 'TK chi tiêu' };
 export const addDays = (d, n) => new Date(Date.parse(d + 'T00:00:00Z') + n * 86400e3).toISOString().slice(0, 10);
 const r0 = n => Math.round(n || 0), pct = (a, b) => (b > 0 ? Math.round(a / b * 1000) / 10 : 0);
+// Số dư đầu kỳ: mỗi chi nhánh một ngày bắt đầu ghi sổ (bảng opening); chỉ tính giao dịch từ ngày đó trở đi. branch_id 0 = quỹ TK chi tiêu (số dư nằm ở cột bank).
+const SINCE = t => `and ${t}.date >= coalesce((select start_date from tc_opening o where o.branch_id = ${t}.branch_id), '')`;
 const cell = c => (c && typeof c === 'object' ? c.v : c);
 
 // Kỳ báo cáo luôn kết thúc hôm nay (KIỂM KHO CN chỉ trả số theo "N ngày gần nhất"). period: '7' | '30' | '90' | 'thang'.
@@ -35,29 +37,32 @@ export async function fetchKho(base, secret, days, fetchFn = fetch) {
 
 export async function buildReport({ q, branches, ids, from, to, today, kho }) {
   const list = (ids.length ? ids : [0]).join(','), br = branches.filter(b => ids.includes(b.id));
-  const rev = new Map((await q(`select branch_id b, sum(cash) c, sum(transfer) t from tc_revenue where branch_id in (${list}) and date between ? and ? group by branch_id`, from, to)).map(r => [r.b, r]));
-  const exp = await q(`select branch_id b, cat, method, sum(amount) a from tc_expenses where branch_id in (${list}) and date between ? and ? group by branch_id, cat, method`, from, to);
-  const cols = br.map(b => {
-    const rv = rev.get(b.id) || { c: 0, t: 0 }, mine = exp.filter(e => e.b === b.id), ops = Object.fromEntries(ALL_EXP.map(c => [c, mine.filter(e => e.cat === c).reduce((s, e) => s + e.a, 0)])), sm = l => l.reduce((s, c) => s + ops[c], 0);
+  const rev = new Map((await q(`select branch_id b, sum(cash) c, sum(transfer) t from tc_revenue where branch_id in (${list}) and date between ? and ? ${SINCE('tc_revenue')} group by branch_id`, from, to)).map(r => [r.b, r]));
+  const exp = await q(`select branch_id b, cat, method, sum(amount) a from tc_expenses where branch_id in (${list}) and date between ? and ? ${SINCE('tc_expenses')} group by branch_id, cat, method`, from, to);
+  const opens = new Map((await q(`select * from tc_opening where branch_id in (${list})`)).map(o => [o.branch_id, o])), cols = br.map(b => {
+    const op = opens.get(b.id), rv = rev.get(b.id) || { c: 0, t: 0 }, mine = exp.filter(e => e.b === b.id), ops = Object.fromEntries(ALL_EXP.map(c => [c, mine.filter(e => e.cat === c).reduce((s, e) => s + e.a, 0)])), sm = l => l.reduce((s, c) => s + ops[c], 0);
     const m = x => mine.filter(e => e.method === x).reduce((s, e) => s + e.a, 0), k = kho.ok ? kho.rows.get(b.name) : null;
-    const c = { id: b.id, name: b.name, rev_cash: rv.c, rev_transfer: rv.t, revenue: rv.c + rv.t, ops, mua_total: sm(VAR_CATS), van_total: sm(OP_CATS), op_total: sm(ALL_EXP), purchases: mine.filter(e => e.cat === KHO).reduce((s, e) => s + e.a, 0),
+    const c = { id: b.id, name: b.name, start_date: op?.start_date || '', open_cash: op?.cash || 0, open_bank: op?.bank || 0, rev_cash: rv.c, rev_transfer: rv.t, revenue: rv.c + rv.t, ops, mua_total: sm(VAR_CATS), van_total: sm(OP_CATS), op_total: sm(ALL_EXP), purchases: mine.filter(e => e.cat === KHO).reduce((s, e) => s + e.a, 0),
       out_cash: m('tienmat'), out_bank: m('chuyenkhoan'), out_fund: m('tkchitieu'), cogs_ok: !!k, cogs_used: k?.used ?? null, cogs_waste: k?.waste ?? null, stock: k?.stock ?? null };
     return finish(c);
   });
   const sum = f => cols.reduce((s, c) => s + (c[f] || 0), 0), okAll = cols.length > 0 && cols.every(c => c.cogs_ok);
-  const total = finish({ id: 0, name: 'Tổng', rev_cash: sum('rev_cash'), rev_transfer: sum('rev_transfer'), revenue: sum('revenue'), ops: Object.fromEntries(ALL_EXP.map(c => [c, cols.reduce((s, x) => s + x.ops[c], 0)])), mua_total: sum('mua_total'), van_total: sum('van_total'), op_total: sum('op_total'),
+  const total = finish({ id: 0, name: 'Tổng', open_cash: sum('open_cash'), open_bank: sum('open_bank'), rev_cash: sum('rev_cash'), rev_transfer: sum('rev_transfer'), revenue: sum('revenue'), ops: Object.fromEntries(ALL_EXP.map(c => [c, cols.reduce((s, x) => s + x.ops[c], 0)])), mua_total: sum('mua_total'), van_total: sum('van_total'), op_total: sum('op_total'),
     purchases: sum('purchases'), out_cash: sum('out_cash'), out_bank: sum('out_bank'), out_fund: sum('out_fund'), cogs_ok: okAll, cogs_used: okAll ? sum('cogs_used') : null, cogs_waste: okAll ? sum('cogs_waste') : null, stock: okAll ? sum('stock') : null });
-  const days = await q(`select date, sum(cash) cash, sum(transfer) transfer from tc_revenue where branch_id in (${list}) and date between ? and ? group by date order by date`, from, to);
+  const days = await q(`select date, sum(cash) cash, sum(transfer) transfer from tc_revenue where branch_id in (${list}) and date between ? and ? ${SINCE('tc_revenue')} group by date order by date`, from, to);
   const all = (await q('select count(*) n from tc_branches where active = 1'))[0].n === br.length, nap = (await q('select coalesce(sum(amount), 0) v from tc_fund'))[0].v;
-  const cum = (await q(`select coalesce((select sum(cash) from tc_revenue where branch_id in (${list}) and date <= ?), 0) rc, coalesce((select sum(transfer) from tc_revenue where branch_id in (${list}) and date <= ?), 0) rt,
-    coalesce((select sum(amount) from tc_expenses where branch_id in (${list}) and method = 'tienmat' and date <= ?), 0) ec, coalesce((select sum(amount) from tc_expenses where branch_id in (${list}) and method = 'chuyenkhoan' and date <= ?), 0) eb`, today, today, today, today))[0];
-  const fundBal = await fundBalance(q);
-  return { from, to, kho_ok: kho.ok, kho_error: kho.ok ? '' : kho.error, cols, total, days, chain: all,
+  const cum = (await q(`select coalesce((select sum(cash) from tc_revenue where branch_id in (${list}) and date <= ? ${SINCE('tc_revenue')}), 0) rc, coalesce((select sum(transfer) from tc_revenue where branch_id in (${list}) and date <= ? ${SINCE('tc_revenue')}), 0) rt,
+    coalesce((select sum(amount) from tc_expenses where branch_id in (${list}) and method = 'tienmat' and date <= ? ${SINCE('tc_expenses')}), 0) ec, coalesce((select sum(amount) from tc_expenses where branch_id in (${list}) and method = 'chuyenkhoan' and date <= ? ${SINCE('tc_expenses')}), 0) eb`, today, today, today, today))[0];
+  const fundBal = await fundBalance(q), nameOf = new Map([[0, 'Quỹ TK chi tiêu'], ...branches.map(b => [b.id, b.name])]);
+  // Các lần nhập/sửa số dư đầu kỳ hiện ngay trong báo cáo (chi nhánh đang xem; xem cả chuỗi thì thêm quỹ TK chi tiêu).
+  const adjustments = (await q(`select l.*, u.name by_name from tc_opening_log l left join tc_users u on u.id = l.user_id where l.branch_id in (${list}${all ? ',0' : ''}) order by l.id desc limit 30`)).map(l => ({ ...l, branch: nameOf.get(l.branch_id) || '' }));
+  return { from, to, adjustments, fund_open: all ? (await q('select * from tc_opening where branch_id = 0'))[0] || null : null, kho_ok: kho.ok, kho_error: kho.ok ? '' : kho.error, cols, total, days, chain: all,
     fund: { balance: fundBal, nap_period: (await q('select coalesce(sum(amount), 0) v from tc_fund where date between ? and ?', from, to))[0].v, nap_total: nap },
-    assets: { cash: cum.rc - cum.ec, bank: cum.rt - cum.eb, fund: all ? fundBal : null, stock: okAll ? sum('stock') : null } };
+    assets: { cash: total.open_cash + cum.rc - cum.ec, bank: total.open_bank + cum.rt - cum.eb, fund: all ? fundBal : null, stock: okAll ? sum('stock') : null } };
 }
 // Chi tiêu từ TK chi tiêu lấy từ quỹ chung; số dư = tổng nạp − tổng đã chi bằng TK chi tiêu (mọi chi nhánh).
-export const fundBalance = async q => (await q('select coalesce((select sum(amount) from tc_fund), 0) - coalesce((select sum(amount) from tc_expenses where method = \'tkchitieu\'), 0) v'))[0].v;
+export const fundBalance = async q => { const o = (await q('select start_date s, bank b from tc_opening where branch_id = 0'))[0] || { s: '', b: 0 }; // quỹ chung: số dư đầu kỳ + nạp − chi, chỉ tính từ ngày bắt đầu
+  return o.b + (await q("select coalesce((select sum(amount) from tc_fund where date >= ?), 0) - coalesce((select sum(amount) from tc_expenses where method = 'tkchitieu' and date >= ?), 0) v", o.s, o.s))[0].v; };
 
 function finish(c) {
   c.cogs = c.cogs_ok ? c.cogs_used + c.cogs_waste : null; // giá vốn = xuất dùng (kiểm kho) + hàng hủy đã duyệt

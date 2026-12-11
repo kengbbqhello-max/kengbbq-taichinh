@@ -12,3 +12,5 @@
 Đi kèm: KẺNG BBQ TỔNG v8 (thêm trang TÀI CHÍNH, vai trò quản lý/leader, đăng nhập một lần, Dashboard Tổng). Bản sao trước: keng-tong-v7-backup.
 
 | v4.1 (cập nhật) | 2026-12-11 | `/internal/summary` (Dashboard Tổng) có thêm bảng "Chi tiêu các chi nhánh" (nhập kho, mua hàng khác, vận hành, tổng; không tính lệnh nạp quỹ), bảng "Chi tiêu theo phân loại" và biểu đồ "Chi tiêu theo chi nhánh". Chỉ đọc. Đã duyệt trên demo. Bản sao trước: report.js trong thư mục tạm của phiên. |
+
+| v5 | 2026-12-11 | Số dư đầu kỳ: mục menu mới "Số dư đầu kỳ". Chỉ quản lý chuỗi (TỔNG) nhập và sửa; quản lý chi nhánh chỉ xem phần mình, leader không thấy. Mỗi chi nhánh có ngày bắt đầu ghi sổ riêng cùng tiền mặt + ngân hàng; quỹ TK chi tiêu có một số dư chung. Chỉ tính giao dịch từ ngày bắt đầu (doanh thu, chi phí, tài sản, quỹ); không nhập được ngày trước đó. Sửa phải ghi lý do; mỗi lần lưu số cũ, số mới, người sửa, giờ và hiện trong Báo cáo ("Điều chỉnh số dư đầu kỳ"). Báo cáo dòng tiền có dòng số dư đầu kỳ. Chưa nhập số dư thì chạy như cũ (từ 0). 6/6 test. Bản sao trước: keng-taichinh-v4-backup. Bản cloud (src/cloud) chưa cập nhật, cần sinh lại. |

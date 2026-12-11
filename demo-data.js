@@ -19,4 +19,7 @@ export function seedDemo({ run, hashPw, addDays, today }) {
     run('insert into fund (date, amount, note, user_id, created_at, exp_id) values (?,?,?,1,?,?)', day, amt, note, at(day), e); }
   for (const [b, d, amt, cat, note, uid] of [[1, -5, 3.2e6, 'Rau Củ Quả', 'Rau củ mua chợ', 3], [2, -4, 2.4e6, 'Gia Vị', 'Gia vị, nước sốt', 5], [1, -3, 4.1e6, 'Mua hàng nhập kho', 'Hải sản mua gấp cuối tuần', 3], [2, -1, 1.7e6, 'Khác', 'Túi, khăn giấy', 5]])
     run("insert into expenses (branch_id, date, cat, amount, method, note, user_id, created_at) values (?,?,?,?,'tkchitieu',?,?,?)", b, addDays(today, d), cat, amt, note, uid, at(addDays(today, d)));
+  const op0 = at(addDays(today, -7)); // số dư đầu kỳ: bắt đầu ghi sổ trước ngày giao dịch mẫu đầu tiên
+  for (const [b, c, bk] of [[1, 5e6, 40e6], [2, 3e6, 25e6], [0, 0, 2e6]]) { run('insert into opening (branch_id, start_date, cash, bank, user_id, created_at) values (?,?,?,?,1,?)', b, addDays(today, -7), c, bk, op0);
+    run('insert into opening_log (branch_id, at, user_id, new_start, new_cash, new_bank, reason) values (?,?,1,?,?,?,?)', b, op0, addDays(today, -7), c, bk, ''); }
 }
