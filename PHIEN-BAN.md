@@ -1,0 +1,14 @@
+# Lịch sử phiên bản TÀI CHÍNH
+
+| Phiên bản | Ngày | Nội dung |
+| --- | --- | --- |
+| v1 | 2026-12-11 | Trang mới (demo, chưa lên web). Doanh thu theo ngày tách tiền mặt/chuyển khoản; chi tiêu theo khoản, tách tiền mặt/chuyển khoản/TK chi tiêu; TK chi tiêu dùng chung (tổng nạp, leader chi, không chi quá số dư); báo cáo kết quả kinh doanh (lãi gộp, lãi ròng), dòng tiền, tài sản + tồn kho, xuất Excel. Giá vốn và trị giá tồn lấy tự động từ KIỂM KHO CN. Vai trò: TỔNG (xem + nạp quỹ), quản lý chi nhánh (nhập mọi thứ), leader (chỉ chi bằng TK chi tiêu). 5/5 test. |
+| v2 | 2026-12-11 | Mục Chi phí (chỉ quản lý chi nhánh và quản lý chuỗi nhập/sửa/xóa, trừ thẳng vào tổng tiền quán; nhóm mua hàng biến đổi và vận hành). Chi tiêu = chi phí mua hàng, chỉ trừ vào TK chi tiêu. Ô Tổng tiền quán (tiền mặt + ngân hàng). 3 nút nhập nhanh ở Tổng quan (doanh thu, chi tiêu, chi phí). Báo cáo tách mua hàng / vận hành (mua hàng chỉ theo dõi, không trừ lãi lần hai). 5/5 test. Bản sao trước: keng-taichinh-v1-backup. |
+| v3 | 2026-12-11 | Lãi trừ cả chi phí mua hàng biến đổi (Nguyên liệu, Đồ uống, Nạp tiền chi tiêu); riêng "Mua hàng nhập kho" không trừ (giá vốn đã lấy từ kiểm kho). Nút "Nhập Chi Phí" đứng sau Nhập doanh thu, trước Nhập chi tiêu; menu cùng thứ tự. Bỏ mục TK chi tiêu khỏi menu, gộp vào Chi tiêu: số dư, lịch sử, lọc ngày + người chi. Nút Nạp tiền chi tiêu (quản lý, tổng): trừ ngân hàng quán và ghi chi phí mua hàng "Nạp tiền chi tiêu". Chi tiêu của leader luôn là Mua hàng nhập kho. 5/5 test. Bản sao trước: keng-taichinh-v2-backup. |
+| v3.1 | 2026-12-11 | Trang leader gọn: không menu, không thanh dưới, chỉ số dư + nút Nhập chi tiêu + lịch sử chi tiêu của mình (ẩn tổng nạp/tổng chi). Nạp tiền chi tiêu chỉ quản lý và tổng. |
+| v4 | 2026-12-11 | Chi tiêu có phân loại: Mua hàng nhập kho, Thực Phẩm Khác, Nguyên Phụ Liệu, Rau Củ Quả, Gia Vị, Khác (dùng cả ở Chi phí mua hàng). Mua hàng nhập kho không trừ lãi; các loại khác trừ vào lãi khi chi. "Nạp tiền chi tiêu" vẫn ghi chi phí mua hàng và trừ ngân hàng nhưng không trừ lãi (tránh trừ hai lần với khoản tiêu ra). Chi phí vận hành "Khác" đổi tên "Chi phí khác". Leader xem lịch sử mọi người. |
+| v4.1 | 2026-12-11 | Đổi giao diện sang xanh navy + xanh nhạt + trắng (theme-navy.css thay theme-camdat.css, màu biểu đồ, theme-color). Không đổi chức năng. Bản sao trước: keng-taichinh-v3-backup. |
+
+Đi kèm: KẺNG BBQ TỔNG v8 (thêm trang TÀI CHÍNH, vai trò quản lý/leader, đăng nhập một lần, Dashboard Tổng). Bản sao trước: keng-tong-v7-backup.
+
+| v4.1 (cập nhật) | 2026-12-11 | `/internal/summary` (Dashboard Tổng) có thêm bảng "Chi tiêu các chi nhánh" (nhập kho, mua hàng khác, vận hành, tổng; không tính lệnh nạp quỹ), bảng "Chi tiêu theo phân loại" và biểu đồ "Chi tiêu theo chi nhánh". Chỉ đọc. Đã duyệt trên demo. Bản sao trước: report.js trong thư mục tạm của phiên. |

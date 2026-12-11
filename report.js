@@ -1,0 +1,90 @@
+// Tính báo cáo tài chính (kết quả kinh doanh, dòng tiền, tài sản) và số liệu cho Dashboard Tổng. Chỉ đọc.
+// Giá vốn và trị giá tồn kho lấy tự động từ KIỂM KHO CN (GET /internal/summary), không nhập tay.
+export const KHO = 'Mua hàng nhập kho'; // hàng mua về kho: không phải chi phí, giá vốn tính theo xuất dùng khi kiểm kho
+export const OP_CATS = ['Lương & phụ cấp', 'Mặt bằng', 'Điện nước', 'Gas, than', 'Marketing', 'Sửa chữa, bảo trì', 'Dụng cụ, vật dụng', 'Phí ngân hàng, POS', 'Chi phí khác'];
+export const NAP = 'Nạp tiền chi tiêu'; // nạp vào TK chi tiêu: trừ ngân hàng của quán, ghi là chi phí mua hàng
+export const CHITIEU_CATS = [KHO, 'Thực Phẩm Khác', 'Nguyên Phụ Liệu', 'Rau Củ Quả', 'Gia Vị', 'Khác']; // phân loại chi tiêu mua hàng
+export const MUA_CATS = [...CHITIEU_CATS, NAP]; // chi phí mua hàng (biến đổi)
+export const VAR_CATS = CHITIEU_CATS.slice(1); // mua hàng tính vào lãi; không trừ: KHO (giá vốn đã lấy từ kiểm kho) và NAP (chỉ là chuyển tiền vào quỹ, tiêu ra mới tính)
+const ALL_EXP = [...VAR_CATS, ...OP_CATS];
+export const CATS = [...MUA_CATS, ...OP_CATS];
+export const METHODS = { tienmat: 'Tiền mặt', chuyenkhoan: 'Chuyển khoản', tkchitieu: 'TK chi tiêu' };
+export const addDays = (d, n) => new Date(Date.parse(d + 'T00:00:00Z') + n * 86400e3).toISOString().slice(0, 10);
+const r0 = n => Math.round(n || 0), pct = (a, b) => (b > 0 ? Math.round(a / b * 1000) / 10 : 0);
+const cell = c => (c && typeof c === 'object' ? c.v : c);
+
+// Kỳ báo cáo luôn kết thúc hôm nay (KIỂM KHO CN chỉ trả số theo "N ngày gần nhất"). period: '7' | '30' | '90' | 'thang'.
+export function periodRange(period, today) {
+  const from = period === 'thang' ? today.slice(0, 8) + '01' : addDays(today, -(Math.min(Math.max(Number(period) || 7, 1), 90) - 1));
+  return { from, to: today, days: Math.round((Date.parse(today) - Date.parse(from)) / 86400e3) + 1 };
+}
+
+const cache = new Map(); // shortcut: nhớ 30 giây trong RAM mỗi kỳ; chạy nhiều bản sao thì mỗi bản gọi riêng, vẫn đúng
+export async function fetchKho(base, secret, days, fetchFn = fetch) {
+  const key = base + '|' + days, hit = fetchFn === fetch ? cache.get(key) : null; if (hit && Date.now() - hit.t < 30e3) return hit.v;
+  let v;
+  try {
+    const res = await fetchFn(base.replace(/\/$/, '') + '/internal/summary?days=' + days, { headers: { 'X-Sync-Secret': secret }, signal: AbortSignal.timeout(6000) });
+    const j = await res.json().catch(() => ({})); if (!res.ok) throw new Error(j.error || res.status);
+    const t = (j.tables || []).find(x => x.title === 'Theo chi nhánh'); if (!t) throw new Error('KIỂM KHO CN trả dữ liệu không đúng định dạng');
+    v = { ok: true, rows: new Map(t.rows.map(r => [r[0], { waste: r0(cell(r[2])), used: r0(cell(r[3])), stock: r0(cell(r[4])) }])) };
+  } catch (e) { v = { ok: false, error: 'Chưa đọc được dữ liệu từ KIỂM KHO CN (' + (e.message || e) + ')', rows: new Map() }; }
+  cache.set(key, { t: Date.now(), v }); return v;
+}
+
+export function buildReport({ q, branches, ids, from, to, today, kho }) {
+  const list = (ids.length ? ids : [0]).join(','), br = branches.filter(b => ids.includes(b.id));
+  const rev = new Map(q(`select branch_id b, sum(cash) c, sum(transfer) t from revenue where branch_id in (${list}) and date between ? and ? group by branch_id`, from, to).map(r => [r.b, r]));
+  const exp = q(`select branch_id b, cat, method, sum(amount) a from expenses where branch_id in (${list}) and date between ? and ? group by branch_id, cat, method`, from, to);
+  const cols = br.map(b => {
+    const rv = rev.get(b.id) || { c: 0, t: 0 }, mine = exp.filter(e => e.b === b.id), ops = Object.fromEntries(ALL_EXP.map(c => [c, mine.filter(e => e.cat === c).reduce((s, e) => s + e.a, 0)])), sm = l => l.reduce((s, c) => s + ops[c], 0);
+    const m = x => mine.filter(e => e.method === x).reduce((s, e) => s + e.a, 0), k = kho.ok ? kho.rows.get(b.name) : null;
+    const c = { id: b.id, name: b.name, rev_cash: rv.c, rev_transfer: rv.t, revenue: rv.c + rv.t, ops, mua_total: sm(VAR_CATS), van_total: sm(OP_CATS), op_total: sm(ALL_EXP), purchases: mine.filter(e => e.cat === KHO).reduce((s, e) => s + e.a, 0),
+      out_cash: m('tienmat'), out_bank: m('chuyenkhoan'), out_fund: m('tkchitieu'), cogs_ok: !!k, cogs_used: k?.used ?? null, cogs_waste: k?.waste ?? null, stock: k?.stock ?? null };
+    return finish(c);
+  });
+  const sum = f => cols.reduce((s, c) => s + (c[f] || 0), 0), okAll = cols.length > 0 && cols.every(c => c.cogs_ok);
+  const total = finish({ id: 0, name: 'Tổng', rev_cash: sum('rev_cash'), rev_transfer: sum('rev_transfer'), revenue: sum('revenue'), ops: Object.fromEntries(ALL_EXP.map(c => [c, cols.reduce((s, x) => s + x.ops[c], 0)])), mua_total: sum('mua_total'), van_total: sum('van_total'), op_total: sum('op_total'),
+    purchases: sum('purchases'), out_cash: sum('out_cash'), out_bank: sum('out_bank'), out_fund: sum('out_fund'), cogs_ok: okAll, cogs_used: okAll ? sum('cogs_used') : null, cogs_waste: okAll ? sum('cogs_waste') : null, stock: okAll ? sum('stock') : null });
+  const days = q(`select date, sum(cash) cash, sum(transfer) transfer from revenue where branch_id in (${list}) and date between ? and ? group by date order by date`, from, to);
+  const all = q('select count(*) n from branches where active = 1')[0].n === br.length, nap = q('select ifnull(sum(amount), 0) v from fund')[0].v;
+  const cum = q(`select ifnull((select sum(cash) from revenue where branch_id in (${list}) and date <= ?), 0) rc, ifnull((select sum(transfer) from revenue where branch_id in (${list}) and date <= ?), 0) rt,
+    ifnull((select sum(amount) from expenses where branch_id in (${list}) and method = 'tienmat' and date <= ?), 0) ec, ifnull((select sum(amount) from expenses where branch_id in (${list}) and method = 'chuyenkhoan' and date <= ?), 0) eb`, today, today, today, today)[0];
+  const fundBal = fundBalance(q);
+  return { from, to, kho_ok: kho.ok, kho_error: kho.ok ? '' : kho.error, cols, total, days, chain: all,
+    fund: { balance: fundBal, nap_period: q('select ifnull(sum(amount), 0) v from fund where date between ? and ?', from, to)[0].v, nap_total: nap },
+    assets: { cash: cum.rc - cum.ec, bank: cum.rt - cum.eb, fund: all ? fundBal : null, stock: okAll ? sum('stock') : null } };
+}
+// Chi tiêu từ TK chi tiêu lấy từ quỹ chung; số dư = tổng nạp − tổng đã chi bằng TK chi tiêu (mọi chi nhánh).
+export const fundBalance = q => q('select ifnull((select sum(amount) from fund), 0) - ifnull((select sum(amount) from expenses where method = \'tkchitieu\'), 0) v')[0].v;
+
+function finish(c) {
+  c.cogs = c.cogs_ok ? c.cogs_used + c.cogs_waste : null; // giá vốn = xuất dùng (kiểm kho) + hàng hủy đã duyệt
+  c.gross = c.cogs_ok ? c.revenue - c.cogs : null; c.gross_pct = c.cogs_ok ? pct(c.gross, c.revenue) : null;
+  c.net = c.cogs_ok ? c.gross - c.op_total : null; c.net_pct = c.cogs_ok ? pct(c.net, c.revenue) : null;
+  return c;
+}
+
+// Dashboard Tổng của KẺNG BBQ TỔNG: cùng định dạng { site, kpis, charts, tables, alerts }.
+export function financeSummary({ q, branches, today, days, branch, kho }) {
+  const { from } = periodRange(String(days), today), ids = branches.filter(b => !branch || b.id === branch).map(b => b.id);
+  const r = buildReport({ q, branches, ids, from, to: today, today, kho }), t = r.total, v = x => (x == null ? 'Chưa có' : { v: r0(x), fmt: 'vnd' });
+  const dates = Array.from({ length: days }, (_, i) => addDays(from, i)), byDay = new Map(r.days.map(d => [d.date, d])), alerts = [];
+  const miss = r.cols.filter(c => !q('select 1 from revenue where branch_id = ? and date = ?', c.id, addDays(today, -1)).length);
+  if (miss.length) alerts.push({ level: 'warn', text: `${miss.length} chi nhánh chưa nhập doanh thu hôm qua: ${miss.map(c => c.name).join(', ')}` });
+  if (r.fund.balance < 5e6) alerts.push({ level: r.fund.balance < 0 ? 'bad' : 'warn', text: `Tài khoản chi tiêu còn ${r0(r.fund.balance).toLocaleString('vi-VN')} ₫, cần nạp thêm` });
+  if (t.net != null && t.net < 0) alerts.push({ level: 'bad', text: `Lãi ròng ${days} ngày đang âm (${r0(t.net).toLocaleString('vi-VN')} ₫)` });
+  if (!r.kho_ok) alerts.push({ level: 'warn', text: r.kho_error });
+  const k = (label, value, fmt) => ({ label, value: typeof value === 'number' ? r0(value) : value, ...(fmt ? { fmt } : {}) });
+  return { site: 'taichinh', alerts,
+    kpis: [k(`Doanh thu (${days} ngày)`, t.revenue, 'vnd'), k('Tiền mặt', t.rev_cash, 'vnd'), k('Chuyển khoản', t.rev_transfer, 'vnd'), k('Chi phí (tính vào lãi)', t.op_total, 'vnd'),
+      t.gross == null ? { label: 'Lãi gộp', value: 'Chưa có' } : k('Lãi gộp', t.gross, 'vnd'), t.net == null ? { label: 'Lãi ròng', value: 'Chưa có' } : k('Lãi ròng', t.net, 'vnd'),
+      t.stock == null ? { label: 'Trị giá tồn kho', value: 'Chưa có' } : k('Trị giá tồn kho', t.stock, 'vnd'), k('Số dư TK chi tiêu', r.fund.balance, 'vnd')],
+    charts: [{ title: 'Doanh thu theo ngày', type: 'bar', labels: dates, series: [{ name: 'Tiền mặt', data: dates.map(d => r0(byDay.get(d)?.cash)) }, { name: 'Chuyển khoản', data: dates.map(d => r0(byDay.get(d)?.transfer)) }] },
+      { title: 'Lãi ròng theo chi nhánh', type: 'bar', labels: r.cols.map(c => c.name), series: [{ name: 'Lãi ròng', data: r.cols.map(c => r0(c.net)) }] },
+      { title: 'Chi tiêu theo chi nhánh', type: 'bar', labels: r.cols.map(c => c.name), series: [{ name: 'Mua hàng', data: r.cols.map(c => r0(c.mua_total)) }, { name: 'Vận hành', data: r.cols.map(c => r0(c.van_total)) }] }],
+    tables: [{ title: 'Theo chi nhánh', wide: true, cols: ['Chi nhánh', 'Doanh thu', 'Tiền mặt', 'Chuyển khoản', 'Lãi gộp', 'Lãi ròng', 'Trị giá tồn'], rows: [...r.cols, t].map(c => [c.name, v(c.revenue), v(c.rev_cash), v(c.rev_transfer), v(c.gross), v(c.net), v(c.stock)]) },
+      // Chi tiêu từng chi nhánh (phiếu chi nhập ở TÀI CHÍNH): tóm tắt rồi chi tiết theo phân loại. Tổng chi tiêu = nhập kho + mua hàng khác + vận hành (không tính lệnh nạp quỹ để khỏi tính hai lần). Nhập kho không trừ vào lãi vì giá vốn lấy từ kiểm kho.
+      { title: 'Chi tiêu các chi nhánh', wide: true, cols: ['Chi nhánh', 'Mua hàng nhập kho', 'Mua hàng khác', 'Chi phí vận hành', 'Tổng chi tiêu'], rows: [...r.cols, t].map(c => [c.name, v(c.purchases), v(c.mua_total), v(c.van_total), v(c.purchases + c.mua_total + c.van_total)]) },
+      { title: 'Chi tiêu theo phân loại', wide: true, limit: 8, cols: ['Phân loại', ...r.cols.map(c => c.name), 'Tổng'], rows: [...VAR_CATS, ...OP_CATS].map(k => [k, ...r.cols.map(c => v(c.ops[k])), v(t.ops[k])]).filter(row => row.slice(1).some(x => x.v)) }] };
+}

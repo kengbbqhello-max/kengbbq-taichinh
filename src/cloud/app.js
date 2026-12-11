@@ -1,0 +1,211 @@
+// TỰ SINH từ server.js bằng cong-cu-chuyen-cloud/convert-tc.mjs rồi chỉnh tay; sửa nghiệp vụ ở đây, không sửa server.js (bản chạy trên máy).
+// TÀI CHÍNH v1 (Kẻng BBQ): web admin phụ của chuỗi, theo dõi thu chi và báo cáo tài chính từng chi nhánh.
+//   - Tài khoản do KẺNG BBQ TỔNG tạo và đẩy sang /internal/sync. Vai trò: quanly (không gắn chi nhánh = TỔNG, chỉ xem + nạp TK chi tiêu), quanly chi nhánh (nhập doanh thu, chi tiêu), leader (chỉ nhập chi tiêu bằng TK chi tiêu).
+//   - Doanh thu nhập theo ngày, tách tiền mặt / chuyển khoản. Chi tiêu tách tiền mặt / chuyển khoản / TK chi tiêu (tài khoản ngân hàng dùng chung, quán nạp tiền vào, leader tiêu ra).
+//   - Giá vốn và trị giá tồn kho tự lấy từ KIỂM KHO CN (report.js), nên lãi gộp và lãi ròng không cần nhập tay.
+//   node server.js           → dữ liệu thật ở data/taichinh.db
+//   node server.js --demo    → dữ liệu mẫu trong bộ nhớ
+import crypto from 'node:crypto';
+import { AsyncLocalStorage } from 'node:async_hooks';
+import { buildReport, financeSummary, fetchKho, fundBalance, periodRange, addDays, CATS, MUA_CATS, CHITIEU_CATS, OP_CATS, METHODS, NAP, KHO } from './report.js';
+import { verifySsoWeb, ssoFail } from './sso.js';
+
+
+class HttpError extends Error { constructor(status, message) { super(message); this.status = status; } }
+const bad = (m, s = 400) => new HttpError(s, m);
+const amap = (arr, f) => Promise.all(arr.map(f)); // map có await bên trong callback
+const str = (v, name, max = 100, req = true) => { const s = String(v ?? '').trim(); if (req && !s) throw bad(`Thiếu ${name}`); if (s.length > max) throw bad(`${name} quá dài`); return s; };
+const int = (v, name, { min = 0, max = 1e12 } = {}) => { const n = Number(v); if (!Number.isInteger(n) || n < min || n > max) throw bad(`${name} không hợp lệ`); return n; };
+const money = (v, name, min = 0) => { const n = Number(v ?? 0); if (!Number.isFinite(n) || n < min || n > 1e11) throw bad(`${name} không hợp lệ`); return Math.round(n); };
+const DATE = /^\d{4}-\d{2}-\d{2}$/;
+const date = (v, name = 'ngày') => { if (!DATE.test(String(v)) || Number.isNaN(Date.parse(v))) throw bad(`${name} không hợp lệ`); return String(v); };
+const dateStr = d => new Date(d.getTime() + 7 * 3600e3).toISOString().slice(0, 10);
+const sameSecret = (got, want) => { const a = Buffer.from(String(got || '')), b = Buffer.from(String(want || '')); return a.length === b.length && a.length > 0 && crypto.timingSafeEqual(a, b); };
+const USERNAME = /^[a-z0-9._-]{3,30}$/;
+export const ROLES = ['quanly', 'leader'];
+const BACK_DAYS = 62; // chỉ cho nhập lùi tối đa ~2 tháng, tránh sửa số của kỳ đã chốt từ lâu
+
+export function createApp({ demo = false, syncSecret = '', khoUrl = 'https://kengbbq-kiemkho.pages.dev', fetchFn } = {}) {
+  const als = new AsyncLocalStorage(), cur = () => als.getStore().db;
+  const q = (sql, ...a) => cur().all(sql, ...a), q1 = (sql, ...a) => cur().get(sql, ...a);
+  const ID_TABLES = new Set(['tc_users', 'tc_revenue', 'tc_expenses', 'tc_fund']);
+  const run = async (sql, ...a) => { // giống SQLite: trả { lastInsertRowid, changes }
+    const m = /^\s*insert\s+into\s+(\w+)/i.exec(sql);
+    if (m && ID_TABLES.has(m[1]) && !/on conflict/i.test(sql)) return { lastInsertRowid: await cur().insert(sql, ...a), changes: 1 };
+    return cur().run(sql, ...a);
+  };
+  const tx = fn => { const st = als.getStore(); return st.inTx ? fn() : st.db.tx(t => als.run({ db: t, inTx: true }, fn)); };
+  // Mật khẩu băm bcrypt ngay trong Postgres (Worker gói Free chỉ có 10ms CPU).
+  const hashPw = async pw => (await q1("select extensions.crypt(?, extensions.gen_salt('bf', 10)) h", pw)).h;
+  const checkPw = async (pw, h) => /^\$2[aby]\$/.test(String(h)) ? (await q1('select extensions.crypt(?, ?) = ? ok', pw, h, h)).ok : false;
+  const now = () => new Date(), todayStr = () => dateStr(now());
+  const tools = { run, q, q1, hashPw, addDays, get today() { return todayStr(); } };
+
+  // ---------- phiên đăng nhập, quyền ----------
+  const parseCookie = h => Object.fromEntries(String(h || '').split(';').map(s => s.trim().split('=')).filter(x => x[0]).map(([k, ...v]) => [k, v.join('=')]));
+  const userFrom = async req => { const t = parseCookie(req.headers.cookie).sid_tc; return t ? await q1('select u.* from tc_sessions s join tc_users u on u.id = s.user_id where s.token = ? and u.active = 1', t) : null; };
+  const pub = u => ({ id: u.id, username: u.username, name: u.name, role: u.role, branch_id: u.branch_id ?? null });
+  const activeBranches = async () => await q('select id, name, address from tc_branches where active = 1 order by id');
+  const isChain = u => !u.branch_id && u.role === 'quanly';
+  const needMgr = u => { if (u.role === 'leader') throw bad('Leader chỉ nhập chi tiêu bằng tài khoản chi tiêu', 403); }; // doanh thu, lãi lỗ: quản lý và tổng
+  const scopeIds = async (user, req, query) => {
+    const all = (await activeBranches()).map(b => b.id); if (user.branch_id) return all.includes(user.branch_id) ? [user.branch_id] : [];
+    const pick = String(req.headers['x-branch'] || query.branch || 'all'); if (pick === 'all') return all;
+    const id = Number(pick); if (!all.includes(id)) throw bad('Chi nhánh không hợp lệ'); return [id];
+  };
+  const writeBranch = async user => { if (!user.branch_id || !await q1('select 1 from tc_branches where id = ? and active = 1', user.branch_id)) throw bad('Tài khoản tổng chỉ xem, hãy đăng nhập tài khoản của chi nhánh để nhập', 403); return user.branch_id; };
+  const inList = ids => ids.length ? ids.join(',') : '0';
+  const okDate = v => { const d = date(v), t = todayStr(); if (d > t) throw bad('Không nhập được ngày trong tương lai'); if (d < addDays(t, -BACK_DAYS)) throw bad(`Chỉ nhập lùi tối đa ${BACK_DAYS} ngày`); return d; };
+  const kho = days => fetchKho(khoUrl, syncSecret, days, fetchFn);
+  const nameOf = async id => (await q1('select name from tc_branches where id = ?', id))?.name || '';
+
+  // ---------- API ----------
+  const routes = [];
+  const R = (method, pattern, fn, open = false) => routes.push({ method, re: new RegExp('^' + pattern.replace(/:(\w+)/g, '(?<$1>[^/]+)') + '$'), fn, open });
+  R('GET', '/api/auth/hint', () => ({ hint: demo ? 'Tài khoản demo: admin (TỔNG, xem tất cả + nạp TK chi tiêu), ql1 (quản lý Q1), lead1 (leader Q1), ql2 (quản lý Q3) · Mật khẩu: demo1234' : '' }), true);
+  R('POST', '/api/auth/login', async ({ body }, res) => {
+    const u = await q1('select * from tc_users where username = ?', String(body.username ?? '').trim().toLowerCase());
+    if (!u || !u.active || !await checkPw(String(body.password ?? ''), u.pass)) throw bad('Sai tên đăng nhập hoặc mật khẩu', 401);
+    const token = crypto.randomBytes(24).toString('hex'); await run('insert into tc_sessions values (?, ?, ?)', token, u.id, now().toISOString());
+    res.setHeader('Set-Cookie', `sid_tc=${token}; HttpOnly; SameSite=Lax; Path=/; Max-Age=${30 * 86400}`); return { ok: true };
+  }, true);
+  R('POST', '/api/auth/logout', async ({ req }, res) => { const t = parseCookie(req.headers.cookie).sid_tc; if (t) await run('delete from tc_sessions where token = ?', t); res.setHeader('Set-Cookie', 'sid_tc=; HttpOnly; Path=/; Max-Age=0'); return { ok: true }; }, true);
+  R('GET', '/api/auth/me', async ({ user }) => ({ user: pub(user), chain: isChain(user), leader: user.role === 'leader', demo, cats: CATS, chitieu: CHITIEU_CATS, nap: NAP, mua: MUA_CATS, op: OP_CATS, methods: METHODS, branches: user.branch_id ? (await activeBranches()).filter(b => b.id === user.branch_id) : await activeBranches() }));
+  R('POST', '/api/auth/password', async ({ user, body }) => {
+    if (!await checkPw(String(body.old_password ?? ''), user.pass)) throw bad('Mật khẩu hiện tại không đúng', 403); const n = String(body.new_password ?? ''); if (n.length < 6) throw bad('Mật khẩu mới tối thiểu 6 ký tự');
+    await run('update tc_users set pass = ? where id = ?', await hashPw(n), user.id); return { ok: true };
+  });
+
+  // báo cáo (tổng quan, kết quả kinh doanh, dòng tiền, tài sản): quản lý và tổng
+  R('GET', '/api/report', async ({ user, req, query }) => {
+    needMgr(user); const ids = await scopeIds(user, req, query), t = todayStr(), p = periodRange(['7', '30', '90', 'thang'].includes(query.period) ? query.period : '7', t);
+    return { ...await buildReport({ q, branches: await activeBranches(), ids, from: p.from, to: p.to, today: t, kho: await kho(p.days) }), period: query.period || '7', today: t };
+  });
+
+  // doanh thu: mỗi chi nhánh một dòng mỗi ngày, nhập lại cùng ngày thì ghi đè
+  R('GET', '/api/revenue', async ({ user, req, query }) => {
+    needMgr(user); const ids = await scopeIds(user, req, query), t = todayStr(), from = query.from ? date(query.from) : addDays(t, -29), to = query.to ? date(query.to) : t;
+    return await amap(await q(`select r.*, u.name by_name from tc_revenue r left join tc_users u on u.id = r.user_id where r.branch_id in (${inList(ids)}) and r.date between ? and ? order by r.date desc, r.branch_id limit 400`, from, to), async r => ({ ...r, branch: await nameOf(r.branch_id), total: r.cash + r.transfer }));
+  });
+  R('POST', '/api/revenue', async ({ user, body }) => {
+    needMgr(user); const b = await writeBranch(user), d = okDate(body.date), cash = money(body.cash, 'tiền mặt'), transfer = money(body.transfer, 'chuyển khoản');
+    await run(`insert into tc_revenue (branch_id, date, cash, transfer, note, user_id, created_at) values (?,?,?,?,?,?,?) on conflict(branch_id, date) do update set cash = excluded.cash, transfer = excluded.transfer, note = excluded.note, user_id = excluded.user_id, created_at = excluded.created_at`,
+      b, d, cash, transfer, str(body.note, 'ghi chú', 300, false), user.id, now().toISOString()); return { ok: true };
+  });
+  R('POST', '/api/revenue/:id/delete', async ({ user, params }) => { needMgr(user); const b = await writeBranch(user); if (!await q1('select 1 from tc_revenue where id = ? and branch_id = ?', int(params.id, 'dòng', { min: 1 }), b)) throw bad('Không tìm thấy', 404); await run('delete from tc_revenue where id = ?', Number(params.id)); return { ok: true }; });
+
+  // chi tiêu
+  const expOut = async e => ({ ...e, branch: await nameOf(e.branch_id), method_label: METHODS[e.method] });
+  R('GET', '/api/expenses', async ({ user, req, query }) => {
+    const ids = await scopeIds(user, req, query), t = todayStr(), from = query.from ? date(query.from) : addDays(t, -29), to = query.to ? date(query.to) : t, own = (user.role === 'leader' ? ' and e.user_id = ' + Number(user.id) : '') + (query.type === 'chitieu' ? " and e.method = 'tkchitieu'" : query.type === 'chiphi' ? " and e.method <> 'tkchitieu'" : ''); // leader chỉ thấy khoản của mình
+    return await amap(await q(`select e.*, u.name by_name from tc_expenses e left join tc_users u on u.id = e.user_id where e.branch_id in (${inList(ids)}) and e.date between ? and ?${own} order by e.date desc, e.id desc limit 500`, from, to), expOut);
+  });
+  // Chi tiêu (quản lý chi nhánh, leader): luôn là chi phí mua hàng, luôn trừ vào TK chi tiêu dùng chung.
+  R('POST', '/api/expenses', async ({ user, body }) => {
+    const b = await writeBranch(user), d = okDate(body.date), cat = body.cat ? str(body.cat, 'phân loại') : KHO, amount = money(body.amount, 'số tiền', 1);
+    return await tx(async () => { const bal = await fundBalance(q); if (amount > bal) throw bad(`Tài khoản chi tiêu chỉ còn ${bal.toLocaleString('vi-VN')} ₫, không đủ để chi`, 409);
+      if (!CHITIEU_CATS.includes(cat)) throw bad('Phân loại chi tiêu không hợp lệ');
+      return { id: Number((await run('insert into tc_expenses (branch_id, date, cat, amount, method, note, user_id, created_at) values (?,?,?,?,?,?,?,?)', b, d, cat, amount, 'tkchitieu', str(body.note, 'ghi chú', 300, false), user.id, now().toISOString())).lastInsertRowid) }; });
+  });
+  // Chi phí (chỉ quản lý chi nhánh và quản lý chuỗi): trừ thẳng vào tổng tiền quán (tiền mặt hoặc ngân hàng), gồm chi phí mua hàng (biến đổi) và chi phí vận hành.
+  R('POST', '/api/costs', async ({ user, body }) => {
+    needMgr(user); const b = isChain(user) ? int(body.branch_id, 'chi nhánh', { min: 1 }) : await writeBranch(user); if (!await q1('select 1 from tc_branches where id = ? and active = 1', b)) throw bad('Chi nhánh không hợp lệ');
+    const d = okDate(body.date), cat = str(body.cat, 'khoản chi'), method = str(body.method, 'hình thức'), amount = money(body.amount, 'số tiền', 1);
+    if (!CATS.includes(cat) || cat === NAP) throw bad('Khoản chi không hợp lệ (Nạp tiền chi tiêu nhập ở mục Chi tiêu)'); if (method !== 'tienmat' && method !== 'chuyenkhoan') throw bad('Chi phí trả bằng tiền mặt hoặc chuyển khoản');
+    return { id: Number((await run('insert into tc_expenses (branch_id, date, cat, amount, method, note, user_id, created_at) values (?,?,?,?,?,?,?,?)', b, d, cat, amount, method, str(body.note, 'ghi chú', 300, false), user.id, now().toISOString())).lastInsertRowid) };
+  });
+  R('POST', '/api/expenses/:id/delete', async ({ user, params }) => { // quản lý chi nhánh xóa khoản của chi nhánh mình, tổng xóa được mọi khoản chi phí; leader chỉ xóa khoản chi tiêu mình vừa nhập hôm nay
+    const e = await q1('select * from tc_expenses where id = ?', int(params.id, 'dòng', { min: 1 })); if (!e) throw bad('Không tìm thấy', 404);
+    if (e.cat === NAP) throw bad('Lần nạp tiền chi tiêu xóa ở mục Chi tiêu', 409);
+    if (isChain(user)) { if (e.method === 'tkchitieu') throw bad('Tài khoản tổng không xóa khoản chi tiêu của chi nhánh', 403); }
+    else { if (e.branch_id !== await writeBranch(user)) throw bad('Không tìm thấy', 404);
+      if (user.role === 'leader' && (e.user_id !== user.id || e.method !== 'tkchitieu' || e.created_at.slice(0, 10) !== now().toISOString().slice(0, 10))) throw bad('Leader chỉ xóa được khoản chi tiêu mình vừa nhập hôm nay', 403); }
+    await run('delete from tc_expenses where id = ?', e.id); return { ok: true };
+  });
+
+  // tài khoản chi tiêu (dùng chung): quán nạp tiền từ tài khoản ngân hàng (ghi là chi phí mua hàng "Nạp tiền chi tiêu"), leader và quản lý chi bằng chi tiêu
+  R('GET', '/api/fund', async ({ user, query }) => {
+    const t = todayStr(), from = query.from ? date(query.from) : addDays(t, -29), to = query.to ? date(query.to) : t, who = Number(query.user) || 0, uf = who ? ` and e.user_id = ${who}` : '', ff = who ? ` and f.user_id = ${who}` : '';
+    const spent = await amap(await q(`select e.date, e.created_at, e.branch_id, e.cat, e.amount, e.note, e.user_id, u.name by_name, e.id from tc_expenses e left join tc_users u on u.id = e.user_id where e.method = 'tkchitieu' and e.date between ? and ?${uf}`, from, to), async e => ({ kind: 'chi', ...e, branch: await nameOf(e.branch_id), amount: -e.amount }));
+    const naps = await amap(await q(`select f.id, f.date, f.created_at, f.amount, f.note, f.user_id, e.branch_id, u.name by_name from tc_fund f left join tc_users u on u.id = f.user_id left join tc_expenses e on e.id = f.exp_id where f.date between ? and ?${ff}`, from, to), async f => ({ kind: 'nap', ...f, branch: await nameOf(f.branch_id) }));
+    const rows = [...spent, ...naps].sort((a, b) => b.date.localeCompare(a.date) || b.created_at.localeCompare(a.created_at));
+    return { balance: await fundBalance(q), nap_total: (await q1('select coalesce(sum(amount), 0) v from tc_fund')).v, spent_total: (await q1("select coalesce(sum(amount), 0) v from tc_expenses where method = 'tkchitieu'")).v, can_nap: user.role !== 'leader', rows, sum_chi: -spent.reduce((s, x) => s + x.amount, 0), sum_nap: naps.reduce((s, x) => s + x.amount, 0),
+      people: await q("select distinct u.id, u.name from tc_users u where u.id in (select user_id from tc_expenses where method = 'tkchitieu') or u.id in (select user_id from tc_fund) order by u.name") };
+  });
+  R('POST', '/api/fund/nap', async ({ user, body }) => { // nạp: trừ ngân hàng của quán (ghi chi phí chuyển khoản cho một chi nhánh) và cộng vào quỹ chi tiêu
+    needMgr(user); const b = isChain(user) ? int(body.branch_id, 'chi nhánh', { min: 1 }) : await writeBranch(user); if (!await q1('select 1 from tc_branches where id = ? and active = 1', b)) throw bad('Chi nhánh không hợp lệ');
+    const d = okDate(body.date), amount = money(body.amount, 'số tiền', 1), note = str(body.note, 'ghi chú', 300, false), at = now().toISOString();
+    return await tx(async () => { const e = Number((await run('insert into tc_expenses (branch_id, date, cat, amount, method, note, user_id, created_at) values (?,?,?,?,?,?,?,?)', b, d, NAP, amount, 'chuyenkhoan', note, user.id, at)).lastInsertRowid);
+      return { id: Number((await run('insert into tc_fund (date, amount, note, user_id, created_at, exp_id) values (?,?,?,?,?,?)', d, amount, note, user.id, at, e)).lastInsertRowid) }; });
+  });
+  R('POST', '/api/fund/:id/delete', async ({ user, params }) => { needMgr(user);
+    const f = await q1('select * from tc_fund where id = ?', int(params.id, 'dòng', { min: 1 })); if (!f) throw bad('Không tìm thấy', 404); if (!isChain(user) && f.user_id !== user.id) throw bad('Chỉ xóa được lần nạp do mình nhập', 403);
+    if (await fundBalance(q) - f.amount < 0) throw bad('Xóa lần nạp này thì tài khoản chi tiêu bị âm vì đã chi hết, hãy xóa các khoản chi trước', 409);
+    await tx(async () => { await run('delete from tc_fund where id = ?', f.id); if (f.exp_id) await run('delete from tc_expenses where id = ?', f.exp_id); }); return { ok: true }; });
+
+  // ---------- nhận chi nhánh + tài khoản từ KẺNG BBQ TỔNG ----------
+  async function sync(body) {
+    const branches = (Array.isArray(body.branches) ? body.branches : []).map(b => ({ id: int(b.id, 'chi nhánh', { min: 1 }), name: str(b.name, 'tên chi nhánh', 80), address: str(b.address, 'địa chỉ', 200, false), active: b.active !== false ? 1 : 0 })), a = body.account;
+    await tx(async () => {
+      for (const b of branches) await run('insert into tc_branches (id, name, address, active) values (?,?,?,?) on conflict(id) do update set name = excluded.name, address = excluded.address, active = excluded.active', b.id, b.name, b.address, b.active);
+      if (a) {
+        const username = str(a.username, 'tên đăng nhập', 30).toLowerCase(); if (!USERNAME.test(username)) throw bad('Tên đăng nhập 3 đến 30 ký tự, chỉ gồm chữ không dấu, số, . _ -');
+        const bid = a.branch_id ? int(a.branch_id, 'chi nhánh', { min: 1 }) : null; if (bid && !await q1('select 1 from tc_branches where id = ?', bid)) throw bad('Chi nhánh chưa có ở TÀI CHÍNH');
+        const role = ROLES.includes(a.role) ? a.role : 'quanly'; if (!bid && role !== 'quanly') throw bad('Leader phải thuộc một chi nhánh');
+        const name = str(a.name, 'họ tên', 80), old = await q1('select * from tc_users where username = ?', username), active = a.active === false ? 0 : 1;
+        if (old) {
+          await run('update tc_users set name = ?, branch_id = ?, role = ?, active = ? where id = ?', name, bid, role, active, old.id);
+          if (a.password) { if (String(a.password).length < 6) throw bad('Mật khẩu tối thiểu 6 ký tự'); await run('update tc_users set pass = ? where id = ?', await hashPw(String(a.password)), old.id); }
+          if (!active || a.password) await run('delete from tc_sessions where user_id = ?', old.id);
+        } else { if (String(a.password ?? '').length < 6) throw bad('Mật khẩu tối thiểu 6 ký tự'); await run('insert into tc_users (username, name, role, pass, branch_id, active) values (?,?,?,?,?,?)', username, name, role, await hashPw(String(a.password)), bid, active); }
+      }
+    });
+    return { ok: true };
+  }
+
+  // ---------- Cloudflare: mỗi yêu cầu gọi handle(request, { db, assets }) ----------
+  const json = (status, data, headers = {}) => Response.json(data, { status, headers: { 'Cache-Control': 'no-store', ...headers } });
+  const secretOk = request => { if (!syncSecret) throw bad('Chưa cài khóa bí mật SYNC_SECRET cho TÀI CHÍNH', 503); if (!sameSecret(request.headers.get('x-sync-secret'), syncSecret)) throw bad('Khóa bí mật không đúng', 403); };
+  const readBody = async (request, max = 100e3) => {
+    const text = await request.text(); if (text.length > max) throw bad('Dữ liệu quá lớn', 413);
+    try { return text ? JSON.parse(text) : {}; } catch { throw bad('Dữ liệu gửi lên không đúng dạng'); }
+  };
+  async function handle(request, { db, assets }) {
+    return als.run({ db }, async () => {
+      const url = new URL(request.url), P = url.pathname, M = request.method, secure = url.protocol === 'https:' ? '; Secure' : '';
+      try {
+        if (P === '/sso' && M === 'GET') { // đăng nhập một lần từ KẺNG BBQ TỔNG; không có tên tài khoản trong mã thì vào bằng tài khoản quản lý chuỗi
+          try {
+            const p = await verifySsoWeb(url.searchParams.get('code'), syncSecret, 'taichinh');
+            const u = p.a ? await q1('select * from tc_users where username = ? and active = 1', p.a) : await q1("select * from tc_users where branch_id is null and role = 'quanly' and active = 1 order by (username = 'admin') desc, id limit 1");
+            if (!u) throw Object.assign(new Error('Trang này chưa có tài khoản quản lý chuỗi'), { status: 403 });
+            const token = crypto.randomBytes(24).toString('hex'); await run('insert into tc_sessions values (?, ?, ?)', token, u.id, now().toISOString());
+            return new Response(null, { status: 302, headers: { Location: '/', 'Set-Cookie': `sid_tc=${token}; HttpOnly; SameSite=Lax; Path=/; Max-Age=2592000${secure}`, 'Cache-Control': 'no-store' } });
+          } catch (e) { return new Response(ssoFail(e.status ? e.message : 'Lỗi máy chủ'), { status: e.status || 500, headers: { 'Content-Type': 'text/html; charset=utf-8', 'Cache-Control': 'no-store' } }); }
+        }
+        if (P === '/internal/sync' && M === 'POST') { secretOk(request); return json(200, await sync(await readBody(request))); }
+        if (P === '/internal/summary' && M === 'GET') { // Dashboard Tổng đọc số liệu tổng hợp (chỉ đọc)
+          secretOk(request);
+          const days = Math.min(Math.max(Number(url.searchParams.get('days')) || 7, 1), 90);
+          return json(200, await financeSummary({ q, branches: await activeBranches(), today: todayStr(), days, branch: Number(url.searchParams.get('branch')) || 0, kho: await kho(days) }));
+        }
+        if (!P.startsWith('/api/')) return assets ? assets(request) : new Response('Không tìm thấy', { status: 404 });
+        const route = routes.map(r => r.method === M && { r, m: r.re.exec(P) }).find(x => x && x.m);
+        if (!route) throw bad('Không tìm thấy', 404);
+        let body = {};
+        if (M === 'POST') { body = await readBody(request); const origin = request.headers.get('origin'); if (origin && new URL(origin).host !== url.host) throw bad('Nguồn gửi không hợp lệ', 403); }
+        const req = { headers: Object.fromEntries(request.headers) }, user = await userFrom(req);
+        if (!route.r.open && !user) throw bad('Vui lòng đăng nhập', 401);
+        const hdr = new Headers(), res = { setHeader: (k, v) => hdr.append(k, v) };
+        const out = await route.r.fn({ req, user, body, query: Object.fromEntries(url.searchParams), params: route.m.groups || {} }, res);
+        const h = new Headers({ 'Cache-Control': 'no-store', 'Content-Type': 'application/json; charset=utf-8' }); for (const c of hdr.getSetCookie()) h.append('Set-Cookie', c + secure);
+        return new Response(JSON.stringify(out ?? { ok: true }), { status: 200, headers: h });
+      } catch (e) {
+        if (e instanceof HttpError) return json(e.status, { error: e.message });
+        console.error(e); return json(500, { error: 'Lỗi máy chủ', code: String(e?.code ?? e?.name ?? '').slice(0, 40) });
+      }
+    });
+  }
+  return { handle, tools, withDb: (db, fn) => als.run({ db }, fn) };
+}
+
