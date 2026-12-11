@@ -30,7 +30,10 @@ async function fetchTong(base, secret, days, fetchFn) {
   const j = await res.json().catch(() => ({})); if (!res.ok) throw new Error(j.error || res.status);
   const k = l => (j.kpis || []).find(x => String(x.label).startsWith(l))?.value, rev = k('Doanh thu ('), profit = k('Lợi nhuận gộp'), stock = k('Giá trị tồn kho'), waste = k('Giá trị hủy');
   if ([rev, profit, stock, waste].some(x => typeof x !== 'number')) throw new Error('Kho Tổng trả dữ liệu không đúng định dạng');
-  return { used: r0(rev - profit), waste: r0(waste), stock: r0(stock) };
+  const recv = k('Khách còn nợ'), pay = k('Nợ nhà cung cấp'), ch = (j.charts || []).find(c => c.title === 'Doanh thu theo ngày');
+  if (typeof recv !== 'number' || typeof pay !== 'number' || !Array.isArray(ch?.labels)) throw new Error('Kho Tổng trả dữ liệu không đúng định dạng');
+  const daily = new Map(ch.labels.map((d, i) => [d, (ch.series || []).reduce((t, x) => t + (Number(x.data?.[i]) || 0), 0)])); // doanh thu từng ngày (tại quầy + online); Kho Tổng không ghi tiền mặt hay chuyển khoản
+  return { used: r0(rev - profit), waste: r0(waste), stock: r0(stock), daily, receivable: r0(recv), payable: r0(pay) };
 }
 export async function fetchKho(base, secret, days, fetchFn = fetch, tongUrl = '') {
   const key = base + '|' + tongUrl + '|' + days, hit = fetchFn === fetch ? cache.get(key) : null; if (hit && Date.now() - hit.t < 30e3) return hit.v;
@@ -45,30 +48,35 @@ export async function fetchKho(base, secret, days, fetchFn = fetch, tongUrl = ''
   cache.set(key, { t: Date.now(), v }); return v;
 }
 
-export async function buildReport({ q, branches, ids, from, to, today, kho }) {
+export async function buildReport({ q, branches, ids, from, to, today, kho, khoCum }) {
   const list = (ids.length ? ids : [0]).join(','), br = branches.filter(b => ids.includes(b.id));
   const rev = new Map((await q(`select branch_id b, sum(cash) c, sum(transfer) t from tc_revenue where branch_id in (${list}) and date between ? and ? ${SINCE('tc_revenue')} group by branch_id`, from, to)).map(r => [r.b, r]));
   const exp = await q(`select branch_id b, cat, method, sum(amount) a from tc_expenses where branch_id in (${list}) and date between ? and ? ${SINCE('tc_expenses')} group by branch_id, cat, method`, from, to);
   const opens = new Map((await q(`select * from tc_opening where branch_id in (${list})`)).map(o => [o.branch_id, o])), cols = br.map(b => {
-    const op = opens.get(b.id), rv = rev.get(b.id) || { c: 0, t: 0 }, mine = exp.filter(e => e.b === b.id), ops = Object.fromEntries(ALL_EXP.map(c => [c, mine.filter(e => e.cat === c).reduce((s, e) => s + e.a, 0)])), sm = l => l.reduce((s, c) => s + ops[c], 0);
+    const op = opens.get(b.id), rv = rev.get(b.id) || { c: 0, t: 0 }, kd = b.id === KHOTONG.id ? kho.rows.get(KHOTONG.name) : null,
+      auto = kd ? [...kd.daily].filter(([d]) => d >= from && d <= to && d >= (op?.start_date || '')).reduce((t, [, x]) => t + x, 0) : 0, // doanh thu Kho tự lấy từ Kho Tổng, không nhập tay
+      mine = exp.filter(e => e.b === b.id), ops = Object.fromEntries(ALL_EXP.map(c => [c, mine.filter(e => e.cat === c).reduce((s, e) => s + e.a, 0)])), sm = l => l.reduce((s, c) => s + ops[c], 0);
     const m = x => mine.filter(e => e.method === x).reduce((s, e) => s + e.a, 0), k = kho.ok ? kho.rows.get(b.name) : null;
-    const c = { id: b.id, name: b.name, start_date: op?.start_date || '', open_cash: op?.cash || 0, open_bank: op?.bank || 0, rev_cash: rv.c, rev_transfer: rv.t, revenue: rv.c + rv.t, ops, mua_total: sm(VAR_CATS), van_total: sm(OP_CATS), op_total: sm(ALL_EXP), purchases: mine.filter(e => e.cat === KHO).reduce((s, e) => s + e.a, 0),
+    const c = { id: b.id, name: b.name, start_date: op?.start_date || '', open_cash: op?.cash || 0, open_bank: op?.bank || 0, rev_cash: rv.c, rev_transfer: rv.t + auto, rev_auto: auto, revenue: rv.c + rv.t + auto, ops, mua_total: sm(VAR_CATS), van_total: sm(OP_CATS), op_total: sm(ALL_EXP), purchases: mine.filter(e => e.cat === KHO).reduce((s, e) => s + e.a, 0),
       out_cash: m('tienmat'), out_bank: m('chuyenkhoan'), out_fund: m('tkchitieu'), cogs_ok: !!k, cogs_used: k?.used ?? null, cogs_waste: k?.waste ?? null, stock: k?.stock ?? null };
     return finish(c);
   });
   const sum = f => cols.reduce((s, c) => s + (c[f] || 0), 0), okAll = cols.length > 0 && cols.every(c => c.cogs_ok);
-  const total = finish({ id: 0, name: 'Tổng', open_cash: sum('open_cash'), open_bank: sum('open_bank'), rev_cash: sum('rev_cash'), rev_transfer: sum('rev_transfer'), revenue: sum('revenue'), ops: Object.fromEntries(ALL_EXP.map(c => [c, cols.reduce((s, x) => s + x.ops[c], 0)])), mua_total: sum('mua_total'), van_total: sum('van_total'), op_total: sum('op_total'),
+  const total = finish({ id: 0, name: 'Tổng', open_cash: sum('open_cash'), open_bank: sum('open_bank'), rev_cash: sum('rev_cash'), rev_transfer: sum('rev_transfer'), rev_auto: sum('rev_auto'), revenue: sum('revenue'), ops: Object.fromEntries(ALL_EXP.map(c => [c, cols.reduce((s, x) => s + x.ops[c], 0)])), mua_total: sum('mua_total'), van_total: sum('van_total'), op_total: sum('op_total'),
     purchases: sum('purchases'), out_cash: sum('out_cash'), out_bank: sum('out_bank'), out_fund: sum('out_fund'), cogs_ok: okAll, cogs_used: okAll ? sum('cogs_used') : null, cogs_waste: okAll ? sum('cogs_waste') : null, stock: okAll ? sum('stock') : null });
   const days = await q(`select date, sum(cash) cash, sum(transfer) transfer from tc_revenue where branch_id in (${list}) and date between ? and ? ${SINCE('tc_revenue')} group by date order by date`, from, to);
+  const kd = ids.includes(KHOTONG.id) ? kho.rows.get(KHOTONG.name) : null;
+  if (kd) { const st = opens.get(KHOTONG.id)?.start_date || ''; for (const [d, x] of kd.daily) if (x && d >= from && d <= to && d >= st) { const row = days.find(r => r.date === d); if (row) row.transfer += x; else days.push({ date: d, cash: 0, transfer: x }); } days.sort((a, b) => a.date.localeCompare(b.date)); }
   const all = (await q('select count(*) n from tc_branches where active = 1'))[0].n === br.length, nap = (await q('select coalesce(sum(amount), 0) v from tc_fund'))[0].v;
   const cum = (await q(`select coalesce((select sum(cash) from tc_revenue where branch_id in (${list}) and date <= ? ${SINCE('tc_revenue')}), 0) rc, coalesce((select sum(transfer) from tc_revenue where branch_id in (${list}) and date <= ? ${SINCE('tc_revenue')}), 0) rt,
     coalesce((select sum(amount) from tc_expenses where branch_id in (${list}) and method = 'tienmat' and date <= ? ${SINCE('tc_expenses')}), 0) ec, coalesce((select sum(amount) from tc_expenses where branch_id in (${list}) and method = 'chuyenkhoan' and date <= ? ${SINCE('tc_expenses')}), 0) eb`, today, today, today, today))[0];
   const fundBal = await fundBalance(q), nameOf = new Map([[0, 'Quỹ TK chi tiêu'], ...branches.map(b => [b.id, b.name])]);
   // Các lần nhập/sửa số dư đầu kỳ hiện ngay trong báo cáo (chi nhánh đang xem; xem cả chuỗi thì thêm quỹ TK chi tiêu).
   const adjustments = (await q(`select l.*, u.name by_name from tc_opening_log l left join tc_users u on u.id = l.user_id where l.branch_id in (${list}${all ? ',0' : ''}) order by l.id desc limit 30`)).map(l => ({ ...l, branch: nameOf.get(l.branch_id) || '' }));
-  return { from, to, adjustments, fund_open: all ? (await q('select * from tc_opening where branch_id = 0'))[0] || null : null, kho_ok: kho.ok && !(kho.warn && ids.includes(KHOTONG.id)), kho_error: kho.ok ? (ids.includes(KHOTONG.id) ? kho.warn || '' : '') : kho.error, cols, total, days, chain: all,
+  return { from, to, debts: kd ? { receivable: kd.receivable, payable: kd.payable } : null, adjustments, fund_open: all ? (await q('select * from tc_opening where branch_id = 0'))[0] || null : null, kho_ok: kho.ok && !(kho.warn && ids.includes(KHOTONG.id)), kho_error: kho.ok ? (ids.includes(KHOTONG.id) ? kho.warn || '' : '') : kho.error, cols, total, days, chain: all,
     fund: { balance: fundBal, nap_period: (await q('select coalesce(sum(amount), 0) v from tc_fund where date between ? and ?', from, to))[0].v, nap_total: nap },
-    assets: { cash: total.open_cash + cum.rc - cum.ec, bank: total.open_bank + cum.rt - cum.eb, fund: all ? fundBal : null, stock: okAll ? sum('stock') : null } };
+    // shortcut: doanh thu bán hàng của Kho cộng vào ngân hàng từ ngày bắt đầu ghi sổ, nhưng Kho Tổng chỉ trả tối đa 90 ngày gần nhất; sổ dài hơn thì cần số liệu thêm
+    assets: { cash: total.open_cash + cum.rc - cum.ec, bank: total.open_bank + cum.rt - cum.eb + (kd && khoCum ? [...khoCum].filter(([d, x]) => d <= today && d >= (opens.get(KHOTONG.id)?.start_date || '')).reduce((t, [, x]) => t + x, 0) : 0), fund: all ? fundBal : null, stock: okAll ? sum('stock') : null } };
 }
 // Chi tiêu từ TK chi tiêu lấy từ quỹ chung; số dư = tổng nạp − tổng đã chi bằng TK chi tiêu (mọi chi nhánh).
 export const fundBalance = async q => { const o = (await q('select start_date s, bank b from tc_opening where branch_id = 0'))[0] || { s: '', b: 0 }; // quỹ chung: số dư đầu kỳ + nạp − chi, chỉ tính từ ngày bắt đầu
@@ -86,7 +94,7 @@ export async function financeSummary({ q, branches, today, days, branch, kho }) 
   const { from } = periodRange(String(days), today), ids = branches.filter(b => !branch || b.id === branch).map(b => b.id);
   const r = await buildReport({ q, branches, ids, from, to: today, today, kho }), t = r.total, v = x => (x == null ? 'Chưa có' : { v: r0(x), fmt: 'vnd' });
   const dates = Array.from({ length: days }, (_, i) => addDays(from, i)), byDay = new Map(r.days.map(d => [d.date, d])), alerts = [];
-  const miss = []; for (const c of r.cols) if (!(await q('select 1 from tc_revenue where branch_id = ? and date = ?', c.id, addDays(today, -1))).length) miss.push(c);
+  const miss = []; for (const c of r.cols) if (c.id !== KHOTONG.id && !(await q('select 1 from tc_revenue where branch_id = ? and date = ?', c.id, addDays(today, -1))).length) miss.push(c);
   if (miss.length) alerts.push({ level: 'warn', text: `${miss.length} chi nhánh chưa nhập doanh thu hôm qua: ${miss.map(c => c.name).join(', ')}` });
   if (r.fund.balance < 5e6) alerts.push({ level: r.fund.balance < 0 ? 'bad' : 'warn', text: `Tài khoản chi tiêu còn ${r0(r.fund.balance).toLocaleString('vi-VN')} ₫, cần nạp thêm` });
   if (t.net != null && t.net < 0) alerts.push({ level: 'bad', text: `Lãi ròng ${days} ngày đang âm (${r0(t.net).toLocaleString('vi-VN')} ₫)` });

@@ -7,7 +7,7 @@
 //   node server.js --demo    → dữ liệu mẫu trong bộ nhớ
 import crypto from 'node:crypto';
 import { AsyncLocalStorage } from 'node:async_hooks';
-import { buildReport, financeSummary, fetchKho, fundBalance, periodRange, addDays, CATS, MUA_CATS, CHITIEU_CATS, OP_CATS, METHODS, NAP, KHO } from './report.js';
+import { buildReport, financeSummary, fetchKho, fundBalance, periodRange, addDays, CATS, KHOTONG, MUA_CATS, CHITIEU_CATS, OP_CATS, METHODS, NAP, KHO } from './report.js';
 import { verifySsoWeb, ssoFail } from './sso.js';
 
 
@@ -79,7 +79,7 @@ export function createApp({ demo = false, syncSecret = '', khoUrl = 'https://ken
     res.setHeader('Set-Cookie', `sid_tc=${token}; HttpOnly; SameSite=Lax; Path=/; Max-Age=${30 * 86400}`); return { ok: true };
   }, true);
   R('POST', '/api/auth/logout', async ({ req }, res) => { const t = parseCookie(req.headers.cookie).sid_tc; if (t) await run('delete from tc_sessions where token = ?', t); res.setHeader('Set-Cookie', 'sid_tc=; HttpOnly; Path=/; Max-Age=0'); return { ok: true }; }, true);
-  R('GET', '/api/auth/me', async ({ user }) => ({ user: pub(user), chain: isChain(user), acc: isAcc(user), leader: user.role === 'leader', demo, cats: CATS, chitieu: CHITIEU_CATS, nap: NAP, mua: MUA_CATS, op: OP_CATS, methods: METHODS, branches: await myBranches(user) }));
+  R('GET', '/api/auth/me', async ({ user }) => ({ user: pub(user), chain: isChain(user), acc: isAcc(user), kho_id: KHOTONG.id, leader: user.role === 'leader', demo, cats: CATS, chitieu: CHITIEU_CATS, nap: NAP, mua: MUA_CATS, op: OP_CATS, methods: METHODS, branches: await myBranches(user) }));
   R('POST', '/api/auth/password', async ({ user, body }) => {
     if (!await checkPw(String(body.old_password ?? ''), user.pass)) throw bad('Mật khẩu hiện tại không đúng', 403); const n = String(body.new_password ?? ''); if (n.length < 6) throw bad('Mật khẩu mới tối thiểu 6 ký tự');
     await run('update tc_users set pass = ? where id = ?', await hashPw(n), user.id); return { ok: true };
@@ -88,7 +88,9 @@ export function createApp({ demo = false, syncSecret = '', khoUrl = 'https://ken
   // báo cáo (tổng quan, kết quả kinh doanh, dòng tiền, tài sản): quản lý và tổng
   R('GET', '/api/report', async ({ user, req, query }) => {
     needMgr(user); const ids = await scopeIds(user, req, query), t = todayStr(), p = periodRange(['7', '30', '90', 'thang'].includes(query.period) ? query.period : '7', t);
-    return { ...await buildReport({ q, branches: await activeBranches(), ids, from: p.from, to: p.to, today: t, kho: await kho(p.days) }), period: query.period || '7', today: t };
+    const ks = (await q1('select start_date s from tc_opening where branch_id = ?', KHOTONG.id))?.s, cumDays = ks ? Math.min(90, Math.max(1, Math.round((Date.parse(t) - Date.parse(ks)) / 86400e3) + 1)) : 90;
+    const khoCum = ids.includes(KHOTONG.id) ? (await kho(cumDays)).rows.get(KHOTONG.name)?.daily : null; // doanh thu Kho từ ngày bắt đầu ghi sổ đến nay, để cộng vào tiền ngân hàng
+    return { ...await buildReport({ q, branches: await activeBranches(), ids, from: p.from, to: p.to, today: t, kho: await kho(p.days), khoCum }), period: query.period || '7', today: t };
   });
 
   // doanh thu: mỗi chi nhánh một dòng mỗi ngày, nhập lại cùng ngày thì ghi đè
@@ -97,9 +99,9 @@ export function createApp({ demo = false, syncSecret = '', khoUrl = 'https://ken
     return await amap(await q(`select r.*, u.name by_name from tc_revenue r left join tc_users u on u.id = r.user_id where r.branch_id in (${inList(ids)}) and r.date between ? and ? order by r.date desc, r.branch_id limit 400`, from, to), async r => ({ ...r, branch: await nameOf(r.branch_id), total: r.cash + r.transfer }));
   });
   R('POST', '/api/revenue', async ({ user, body }) => {
-    needMgr(user); const b = await pickBranch(user, body, false), d = await okDate(body.date, b), cash = money(body.cash, 'tiền mặt'), transfer = money(body.transfer, 'chuyển khoản');
+    needMgr(user); const b = await pickBranch(user, body, false), d = await okDate(body.date, b), cash = money(body.cash, 'tiền mặt'), transfer = money(body.transfer, 'chuyển khoản'), note = str(body.note, 'ghi chú', 300, b === KHOTONG.id); // Kho: bán hàng tự lấy từ Kho Tổng, nhập tay chỉ là dịch vụ khác nên bắt buộc ghi chú
     await run(`insert into tc_revenue (branch_id, date, cash, transfer, note, user_id, created_at) values (?,?,?,?,?,?,?) on conflict(branch_id, date) do update set cash = excluded.cash, transfer = excluded.transfer, note = excluded.note, user_id = excluded.user_id, created_at = excluded.created_at`,
-      b, d, cash, transfer, str(body.note, 'ghi chú', 300, false), user.id, now().toISOString()); return { ok: true };
+      b, d, cash, transfer, note, user.id, now().toISOString()); return { ok: true };
   });
   R('POST', '/api/revenue/:id/delete', async ({ user, params }) => { needMgr(user); const rv = await q1('select branch_id from tc_revenue where id = ?', int(params.id, 'dòng', { min: 1 })); if (!rv || (isAcc(user) ? !(await grantedIds(user)).includes(rv.branch_id) : rv.branch_id !== await writeBranch(user))) throw bad('Không tìm thấy', 404); await run('delete from tc_revenue where id = ?', Number(params.id)); return { ok: true }; });
 

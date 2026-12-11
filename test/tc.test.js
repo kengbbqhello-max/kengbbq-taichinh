@@ -5,7 +5,10 @@ import { signSso } from '../sso.js';
 
 // KIỂM KHO CN giả: trả bảng "Theo chi nhánh" đúng định dạng của /internal/summary.
 // Kho Tổng giả (http://kt): doanh thu 4tr, lãi gộp 1tr → giá vốn 3tr; hủy 100k; tồn 5tr.
-const TONG = { kpis: [{ label: 'Doanh thu (7 ngày)', value: 4000000 }, { label: 'Lợi nhuận gộp (7 ngày)', value: 1000000 }, { label: 'Giá trị tồn kho', value: 5000000 }, { label: 'Giá trị hủy (7 ngày)', value: 100000 }] };
+// Mỗi ngày bán 500k tại quầy + 100k online (7 ngày = 4,2tr); khách nợ 800k, nợ nhà cung cấp 300k.
+const vnDay = n => new Date(Date.now() + 7 * 3600e3 + n * 86400e3).toISOString().slice(0, 10);
+const TONG = { kpis: [{ label: 'Doanh thu (7 ngày)', value: 4200000 }, { label: 'Lợi nhuận gộp (7 ngày)', value: 1200000 }, { label: 'Giá trị tồn kho', value: 5000000 }, { label: 'Giá trị hủy (7 ngày)', value: 100000 }, { label: 'Khách còn nợ', value: 800000 }, { label: 'Nợ nhà cung cấp', value: 300000 }],
+  charts: [{ title: 'Doanh thu theo ngày', labels: [-6, -5, -4, -3, -2, -1, 0].map(vnDay), series: [{ name: 'Tại quầy', data: Array(7).fill(500000) }, { name: 'Online', data: Array(7).fill(100000) }] }] };
 const fakeKho = (rows, ok = true) => async url => String(url).startsWith('http://kt') ? { ok: true, json: async () => TONG } : ok ? { ok: true, json: async () => ({ tables: [{ title: 'Theo chi nhánh', rows }] }) } : { ok: false, status: 500, json: async () => ({ error: 'hỏng' }) };
 const KHO = [['Q1', 'Đã chốt', { v: 50000 }, { v: 3000000 }, { v: 8000000 }], ['Q3', 'Đã chốt', { v: 0 }, { v: 1000000 }, { v: 2000000 }]];
 
@@ -30,9 +33,10 @@ test('báo cáo: lãi gộp = doanh thu − giá vốn kiểm kho; lãi ròng tr
   await ql1('POST', '/api/costs', { date: today(), cat: 'Mua hàng nhập kho', amount: 900000, method: 'chuyenkhoan' });
   const r = (await admin('GET', '/api/report?period=7')).data, q1 = r.cols.find(c => c.name === 'Q1');
   assert.equal(q1.revenue, 10000000); assert.equal(q1.gross, 10000000 - 3050000); assert.equal(q1.op_total, 2000000); assert.equal(q1.net, 10000000 - 3050000 - 2000000); assert.equal(q1.purchases, 900000);
-  assert.equal(r.total.revenue, 15000000); assert.equal(r.total.cogs, 3050000 + 1000000 + 3100000); assert.equal(r.total.stock, 10000000 + 5000000);
+  assert.equal(r.total.revenue, 15000000 + 4200000); // gồm doanh thu Kho Tổng tự lấy assert.equal(r.total.cogs, 3050000 + 1000000 + 3100000); assert.equal(r.total.stock, 10000000 + 5000000);
   const kt = r.cols.find(c => c.name === 'Kho Tổng'); assert.equal(kt.cogs_used, 3000000); assert.equal(kt.cogs_waste, 100000); assert.equal(kt.stock, 5000000); // lấy từ Kho Tổng
-  assert.equal(r.total.rev_cash, 5000000); assert.equal(r.total.out_cash, 2000000); assert.equal(r.total.out_bank, 900000);
+  assert.equal(r.total.rev_cash, 5000000); assert.equal(r.assets.bank, 10000000 - 900000 + 4200000);; // ngân hàng gồm tiền bán hàng Kho
+  assert.equal(r.total.out_cash, 2000000); assert.equal(r.total.out_bank, 900000);
   assert.equal((await ql1('GET', '/api/report?period=7')).data.cols.length, 1); // quản lý chỉ thấy chi nhánh mình
   close();
 });
@@ -49,7 +53,7 @@ test('tài khoản chi tiêu: chỉ tổng nạp, không chi quá số dư, lead
   assert.equal((await lead('POST', '/api/fund/nap', { date: today(), amount: 1000000 })).status, 403); // leader không nạp
   assert.equal((await admin('POST', '/api/fund/nap', { date: today(), amount: 1000000 })).status, 400); // tổng phải chọn chi nhánh ghi chi phí
   assert.equal((await admin('POST', '/api/fund/nap', { branch_id: 1, date: today(), amount: 1000000 })).status, 200);
-  { const r = (await admin('GET', '/api/report?period=7')).data; assert.equal(r.total.out_bank, 1000000); assert.equal(r.total.op_total, 0); assert.equal(r.assets.bank, -1000000); } // nạp trừ ngân hàng (chi phí mua hàng nhưng chưa trừ lãi, tiêu ra mới tính)
+  { const r = (await admin('GET', '/api/report?period=7')).data; assert.equal(r.total.out_bank, 1000000); assert.equal(r.total.op_total, 0); assert.equal(r.assets.bank, -1000000 + 4200000); } // nạp trừ ngân hàng (chi phí mua hàng nhưng chưa trừ lãi, tiêu ra mới tính)
   await lead('POST', '/api/expenses', { date: today(), cat: 'Rau Củ Quả', amount: 100000 }); await lead('POST', '/api/expenses', { date: today(), cat: 'Mua hàng nhập kho', amount: 50000 });
   assert.equal((await lead('POST', '/api/expenses', { date: today(), cat: 'Mặt bằng', amount: 1 })).status, 400); // phân loại ngoài danh sách chi tiêu
   { const r = (await admin('GET', '/api/report?period=7')).data; assert.equal(r.total.op_total, 100000); assert.equal(r.total.purchases, 50000); } // Rau Củ Quả trừ lãi, Mua hàng nhập kho thì không
@@ -107,7 +111,7 @@ test('số dư đầu kỳ: chỉ tổng nhập/sửa, tính từ ngày bắt đ
   assert.equal((await ql1('POST', '/api/revenue', { date: addD(t, -1), cash: 1, transfer: 0 })).status, 400); // trước ngày bắt đầu
   await ql1('POST', '/api/revenue', { date: t, cash: 1000000, transfer: 2000000 }); await ql1('POST', '/api/costs', { date: t, cat: 'Điện nước', amount: 400000, method: 'tienmat' });
   let r = (await admin('GET', '/api/report?period=7')).data, c1 = r.cols.find(c => c.name === 'Q1');
-  assert.equal(c1.revenue, 3000000); assert.equal(r.assets.cash, 5000000 + 1000000 - 400000); assert.equal(r.assets.bank, 20000000 + 2000000); assert.equal(r.fund.balance, 3000000);
+  assert.equal(c1.revenue, 3000000); assert.equal(r.assets.cash, 5000000 + 1000000 - 400000); assert.equal(r.assets.bank, 20000000 + 2000000 + 4200000); assert.equal(r.fund.balance, 3000000);
   assert.equal((await admin('POST', '/api/opening', { branch_id: 1, start_date: t, cash: 5500000, bank: 20000000 })).status, 400); // sửa phải có lý do
   assert.equal((await admin('POST', '/api/opening', { branch_id: 1, start_date: t, cash: 5500000, bank: 20000000, reason: 'Đếm lại két' })).status, 200);
   r = (await ql1('GET', '/api/report?period=7')).data; assert.equal(r.assets.cash, 5500000 + 1000000 - 400000);
@@ -123,10 +127,11 @@ test('Kế Toán: chỉ thấy và nhập chi nhánh TỔNG cấp (gồm Kho T�
   assert.equal((await kt('POST', '/api/revenue', { branch_id: kho.id, date: t, cash: 1, transfer: 0 })).status, 403);
   assert.equal((await kt('POST', '/api/grants', { user_id: u.id, branch_ids: [kho.id] })).status, 403); // kế toán không tự phân quyền
   assert.equal((await admin('POST', '/api/grants', { user_id: u.id, branch_ids: [kho.id, 1] })).status, 200);
-  assert.equal((await kt('POST', '/api/revenue', { branch_id: kho.id, date: t, cash: 700000, transfer: 300000 })).status, 200);
+  assert.equal((await kt('POST', '/api/revenue', { branch_id: kho.id, date: t, cash: 700000, transfer: 300000 })).status, 400); // Kho nhập tay (dịch vụ khác) bắt buộc ghi chú
+  assert.equal((await kt('POST', '/api/revenue', { branch_id: kho.id, date: t, cash: 700000, transfer: 300000, note: 'Cho thuê kho lạnh' })).status, 200);
   assert.equal((await kt('POST', '/api/costs', { branch_id: 1, date: t, cat: 'Điện nước', amount: 100000, method: 'tienmat' })).status, 200);
   assert.equal((await kt('POST', '/api/revenue', { branch_id: 2, date: t, cash: 1, transfer: 0 })).status, 403); // Q3 chưa cấp
-  const r = (await kt('GET', '/api/report?period=7')).data; assert.deepEqual(r.cols.map(c => c.name).sort(), ['Kho Tổng', 'Kẻng Q1'.replace('Kẻng ', '')].sort()); assert.equal(r.cols.find(c => c.name === 'Kho Tổng').revenue, 1000000);
+  const r = (await kt('GET', '/api/report?period=7')).data; assert.deepEqual(r.cols.map(c => c.name).sort(), ['Kho Tổng', 'Kẻng Q1'.replace('Kẻng ', '')].sort()); const k = r.cols.find(c => c.name === 'Kho Tổng'); assert.equal(k.revenue, 4200000 + 1000000); assert.equal(k.rev_auto, 4200000); assert.equal(k.rev_cash, 700000); assert.equal(k.rev_transfer, 4200000 + 300000); // bán hàng Kho là chuyển khoản assert.deepEqual(r.debts, { receivable: 800000, payable: 300000 });
   assert.equal((await kt('POST', '/api/opening', { branch_id: kho.id, start_date: t, cash: 1, bank: 1 })).status, 403); // không sửa số dư đầu kỳ
   assert.equal((await admin('POST', '/api/opening', { branch_id: kho.id, start_date: t, cash: 2000000, bank: 8000000 })).status, 200);
   const o = (await kt('GET', '/api/opening')).data; assert.equal(o.can_edit, false); assert.equal(o.rows.length, 2);

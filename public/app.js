@@ -5,7 +5,7 @@ import { buildXlsx } from '/xlsx-lite.js';
 const me = { user: null, chain: false, acc: false, leader: false, demo: false, cats: [], chitieu: [], nap: '', mua: [], op: [], methods: {}, branches: [] };
 const multi = () => me.branches.length > 1 && !me.user.branch_id;
 const canWrite = () => !!me.user.branch_id || me.acc;
-const pickSel = (id = 'b', label = 'Chi nhánh') => me.chain || me.acc ? `<p><label for="${id}">${label}</label><select id="${id}">${me.branches.map(b => `<option value="${b.id}">${esc(b.name)}</option>`).join('')}</select></p>` : '';
+const pickSel = (id = 'b', label = 'Chi nhánh', skip = 0) => me.chain || me.acc ? `<p><label for="${id}">${label}</label><select id="${id}">${me.branches.filter(b => b.id !== skip).map(b => `<option value="${b.id}">${esc(b.name)}</option>`).join('')}</select></p>` : '';
 const viewOnly = () => canWrite() ? '' : `<div class="notice">${ic('alert')} Tài khoản tổng chỉ xem. Muốn nhập số liệu, hãy đăng nhập tài khoản của chi nhánh.</div>`;
 const PERIODS = { 7: '7 ngày gần nhất', 30: '30 ngày gần nhất', 90: '90 ngày gần nhất', thang: 'Tháng này' };
 let per = localStorage.getItem('tc-period') || '7'; if (!PERIODS[per]) per = '7';
@@ -39,7 +39,7 @@ function revChart(r) {
 // ================= TỔNG QUAN =================
 async function tongQuan(el) {
   const r = await api('/api/report?period=' + per), t = r.total, tile = (icon, label, val, sub, cls = '') => `<div class="tile ${cls}"><div class="kh">${gi(icon)}<span>${label}</span></div><div class="big">${val}</div><div class="muted">${sub || '&nbsp;'}</div></div>`;
-  const share = t.revenue ? Math.round(t.rev_cash / t.revenue * 100) : 0;
+  const share = t.rev_cash + t.rev_transfer ? Math.round(t.rev_cash / (t.rev_cash + t.rev_transfer) * 100) : 0;
   el.innerHTML = `<div class="page-head"><div><h1>Tổng quan tài chính</h1><div class="upd">${dmyFull(r.from)} đến ${dmyFull(r.to)}</div></div><div class="row" style="flex:0 0 auto">${perSelect()}</div></div>${viewOnlyTong()}
     <div class="quick">${canWrite() ? `<button class="primary" data-q="rev">${ic('cash')} Nhập doanh thu</button>` : ''}<button class="primary" data-q="cost">${ic('receipt')} Nhập Chi Phí</button>${canWrite() ? `<button class="primary" data-q="spend">${ic('cart')} Nhập chi tiêu</button>` : ''}</div>
     ${!r.kho_ok ? `<div class="notice bad">${ic('alert')} ${esc(r.kho_error)}. Lãi gộp, lãi ròng và trị giá tồn kho chưa tính được cho đến khi kết nối lại.</div>` : ''}
@@ -63,10 +63,11 @@ const viewOnlyTong = () => me.chain ? '<div class="notice">Tài khoản tổng c
 // Mỗi hàm vẽ form vào host, gọi done() sau khi lưu.
 async function revenueForm(host, done) {
   const list = await api(`/api/revenue?from=${addDays(today(), -29)}&to=${today()}`);
-  host.innerHTML = `<form id="f"><div class="form-grid">${pickSel()}${dateInput('d')}${mny('c', 'Tiền mặt (₫)')}${mny('t', 'Chuyển khoản (₫)')}<p><label for="n">Ghi chú</label><input id="n" maxlength="300" placeholder="Ví dụ: cuối tuần đông khách"></p><p><button class="primary" style="width:100%">Lưu doanh thu</button></p></div><p class="muted" id="tot" style="margin:10px 0 0"></p></form>`;
+  host.innerHTML = `<form id="f"><div class="form-grid">${pickSel()}${dateInput('d')}${mny('c', 'Tiền mặt (₫)')}${mny('t', 'Chuyển khoản (₫)')}<p><label for="n">Ghi chú</label><input id="n" maxlength="300" placeholder="Ví dụ: cuối tuần đông khách"></p><p><button class="primary" style="width:100%">Lưu doanh thu</button></p></div><p class="muted" id="tot" style="margin:10px 0 0"></p><p class="muted" id="kn" hidden style="margin:6px 0 0">Kho Tổng: doanh thu bán hàng tự lấy từ trang Kho Tổng (chuyển khoản). Ở đây chỉ nhập doanh thu dịch vụ khác và bắt buộc ghi chú.</p></form>`;
   const f = $('#f', host); bindMoney(f);
   const upd = () => { $('#tot', f).textContent = `Tổng doanh thu ngày: ${vnd(mv($('#c', f)) + mv($('#t', f)))}`; }, fill = () => { const x = list.find(r => r.date === $('#d', f).value && (!$('#b', f) || String(r.branch_id) === $('#b', f).value)); setMny($('#c', f), x?.cash); setMny($('#t', f), x?.transfer); $('#n', f).value = x?.note || ''; upd(); };
-  $('#d', f).onchange = fill; if ($('#b', f)) $('#b', f).onchange = fill; f.oninput = upd; fill();
+  const isKho = () => $('#b', f)?.value === String(me.kho_id), kn = () => { $('#kn', f).hidden = !isKho(); $('#n', f).required = isKho(); };
+  $('#d', f).onchange = fill; if ($('#b', f)) $('#b', f).onchange = () => { fill(); kn(); }; kn(); f.oninput = upd; fill();
   f.onsubmit = safe(async e => { e.preventDefault(); await post('/api/revenue', { branch_id: $('#b', f)?.value, date: $('#d', f).value, cash: mv($('#c', f)), transfer: mv($('#t', f)), note: $('#n', f).value }); toast('Đã lưu doanh thu'); done(); });
   return list;
 }
@@ -91,7 +92,7 @@ const quick = (kind, done) => { const t = { rev: ['Nhập doanh thu', revenueFor
 // ================= DOANH THU =================
 async function doanhThu(el) {
   const list = await api(`/api/revenue?from=${addDays(today(), -29)}&to=${today()}`), sum = f => list.reduce((s, x) => s + x[f], 0);
-  el.innerHTML = `<div class="page-head"><div><h1>Doanh thu</h1><div class="upd">Mỗi ngày nhập một lần, tách tiền mặt và chuyển khoản. Nhập lại cùng ngày sẽ ghi đè.</div></div></div>${viewOnly()}
+  el.innerHTML = `<div class="page-head"><div><h1>Doanh thu</h1><div class="upd">Mỗi ngày nhập một lần, tách tiền mặt và chuyển khoản. Nhập lại cùng ngày sẽ ghi đè. Riêng Kho Tổng: doanh thu bán hàng tự lấy từ trang Kho Tổng (chuyển khoản); ở đây chỉ nhập doanh thu dịch vụ khác kèm ghi chú.</div></div></div>${viewOnly()}
     ${canWrite() ? '<div class="card" id="fh"></div>' : ''}
     <div class="card"><h2>${gi('cash')} 30 ngày gần nhất</h2>${list.length ? `<div class="table-wrap"><table><thead><tr><th>Ngày</th>${multi() ? '<th>Chi nhánh</th>' : ''}<th class="num">Tiền mặt</th><th class="num">Chuyển khoản</th><th class="num">Tổng</th><th>Ghi chú</th><th>Người nhập</th>${canWrite() ? '<th></th>' : ''}</tr></thead>
       <tbody>${list.map(x => `<tr><td>${dow(x.date)} ${dmyFull(x.date)}</td>${multi() ? `<td>${esc(x.branch)}</td>` : ''}<td class="num">${vnd(x.cash)}</td><td class="num">${vnd(x.transfer)}</td><td class="num"><b>${vnd(x.total)}</b></td><td>${esc(x.note)}</td><td>${esc(x.by_name || '')}</td>${canWrite() ? `<td><button class="icon-btn" data-x="${x.id}" aria-label="Xóa">${ic('trash')}</button></td>` : ''}</tr>`).join('')}
@@ -150,7 +151,7 @@ const TABS = { kqkd: 'Kết quả kinh doanh', dongtien: 'Dòng tiền', taisan:
 // Mỗi báo cáo là một ma trận: cột là chi nhánh (+ Tổng), dòng có nhãn, kiểu (money | pct | sum | sub). Dùng chung cho màn hình và xuất Excel.
 function matrix(t, r) {
   const cols = [...r.cols, ...(r.cols.length > 1 ? [r.total] : [])], row = (label, f, kind = 'money') => ({ label, kind, vals: cols.map(f) }), subs = list => list.filter(o => cols.some(c => c.ops[o])).map(o => row(o, c => c.ops[o], 'sub'));
-  if (t === 'kqkd') return { cols, rows: [row('Doanh thu bán hàng', c => c.revenue, 'sum'), row('Tiền mặt', c => c.rev_cash, 'sub'), row('Chuyển khoản', c => c.rev_transfer, 'sub'),
+  if (t === 'kqkd') return { cols, rows: [row('Doanh thu bán hàng', c => c.revenue, 'sum'), row('Tiền mặt', c => c.rev_cash, 'sub'), row('Chuyển khoản', c => c.rev_transfer, 'sub'), ...(cols.some(c => c.rev_auto) ? [row('Trong đó từ Kho Tổng (tự lấy, chuyển khoản)', c => c.rev_auto, 'sub')] : []),
     row('Giá vốn hàng bán (theo kiểm kho)', c => c.cogs), row('Xuất dùng', c => c.cogs_used, 'sub'), row('Hàng hủy đã duyệt', c => c.cogs_waste, 'sub'), row('LÃI GỘP', c => c.gross, 'sum'), row('Biên lãi gộp', c => c.gross_pct, 'pct'),
     row('Chi phí mua hàng (biến đổi)', c => c.mua_total), ...subs(me.chitieu.slice(1)), row('Chi phí vận hành', c => c.van_total), ...subs(me.op), row('Tổng chi phí', c => c.op_total, 'sum'),
     row('LÃI RÒNG', c => c.net, 'sum'), row('Biên lãi ròng', c => c.net_pct, 'pct'), row('Theo dõi: Mua hàng nhập kho (không trừ vào lãi, giá vốn đã tính theo kiểm kho)', c => c.purchases, 'sub')] };
@@ -169,12 +170,13 @@ async function baoCao(el) {
     : tab === 'dongtien' ? `<div class="card"><h2>${gi('cash')} Báo cáo dòng tiền</h2><p class="muted" style="margin-top:-4px">Theo ngày thực thu, thực chi. Tách tiền mặt, ngân hàng và tài khoản chi tiêu.</p>${table(m)}
       <ul class="list" style="margin-top:12px"><li><div><b>Đã nạp vào TK chi tiêu trong kỳ</b><div class="muted">trừ ngân hàng của quán, ghi là chi phí mua hàng</div></div><b>${vnd(r.fund.nap_period)}</b></li><li><div><b>Số dư TK chi tiêu hiện tại</b></div><b>${vnd(r.fund.balance)}</b></li></ul></div>`
     : `<div class="card"><h2>${gi('box')} Trị giá tồn kho (tự động theo kiểm kho chi nhánh)</h2>${table(m)}</div>
+      ${r.debts ? `<div class="card"><h2>${gi('receipt')} Công nợ Kho Tổng (hiện tại, theo Kho Tổng)</h2><ul class="list"><li><div><b>Phải thu</b><div class="muted">khách còn nợ Kho</div></div><b>${vnd(r.debts.receivable)}</b></li><li><div><b>Phải trả</b><div class="muted">Kho còn nợ nhà cung cấp</div></div><b>${vnd(r.debts.payable)}</b></li><li class="sum"><div><b>Chênh lệch (phải thu − phải trả)</b></div><b>${v(r.debts.receivable - r.debts.payable)}</b></li></ul><p class="muted" style="margin:10px 0 0">Công nợ chưa cộng vào tổng tài sản bên dưới.</p></div>` : ''}
       <div class="card"><h2>${gi('cash')} Tài sản ghi nhận</h2><p class="muted" style="margin-top:-4px">Số dư đầu kỳ cộng các giao dịch từ ngày bắt đầu ghi sổ của từng chi nhánh${r.cols.some(c => !c.start_date) ? ' (chi nhánh chưa nhập số dư đầu kỳ thì tính từ 0)' : ''}.</p><ul class="list">
         <li class="sum"><div><b>Tổng tiền quán</b><div class="muted">tiền mặt + tiền ngân hàng, trừ dần theo chi phí</div></div><b>${v(a.cash + a.bank)}</b></li><li><div><b>Tiền mặt tại quán</b><div class="muted">thu tiền mặt − chi tiền mặt</div></div><b>${v(a.cash)}</b></li>
         <li><div><b>Tiền ngân hàng</b><div class="muted">thu chuyển khoản − chi chuyển khoản (gồm nạp tiền chi tiêu)</div></div><b>${v(a.bank)}</b></li>
         ${a.fund != null ? `<li><div><b>Tài khoản chi tiêu</b></div><b>${v(a.fund)}</b></li>` : ''}<li><div><b>Hàng tồn kho</b><div class="muted">theo giá nhập</div></div><b>${v(a.stock)}</b></li>
         <li class="sum"><div><b>Tổng tài sản ghi nhận</b></div><b>${a.stock == null ? '<span class="muted">Chưa có</span>' : vnd(a.cash + a.bank + (a.fund || 0) + a.stock)}</b></li></ul>
-        ${r.chain ? '' : '<p class="muted" style="margin:10px 0 0">Đang xem một chi nhánh: tài khoản chi tiêu là quỹ chung nên không tách theo chi nhánh. Chọn "Cả chuỗi" để xem đủ.</p>'}</div>`;
+        ${r.debts ? '<p class="muted" style="margin:10px 0 0">Tiền bán hàng của Kho Tổng tính hoàn toàn là chuyển khoản, cộng vào tiền ngân hàng từ ngày bắt đầu ghi sổ của Kho (Kho Tổng chỉ cho xem tối đa 90 ngày gần nhất).</p>' : ''}${r.chain ? '' : '<p class="muted" style="margin:10px 0 0">Đang xem một chi nhánh: tài khoản chi tiêu là quỹ chung nên không tách theo chi nhánh. Chọn "Cả chuỗi" để xem đủ.</p>'}</div>`;
   el.innerHTML = `<div class="page-head"><div><h1>Báo cáo tài chính</h1><div class="upd">${dmyFull(r.from)} đến ${dmyFull(r.to)}</div></div><div class="row" style="flex:0 0 auto">${perSelect()}<button id="xl">${ic('save')} Xuất Excel</button></div></div>
     ${!r.kho_ok ? `<div class="notice bad">${ic('alert')} ${esc(r.kho_error)}. Các dòng cần kiểm kho hiện "Chưa có".</div>` : ''}
     ${r.adjustments.length ? `<div class="card"><h2>${gi('alert')} Điều chỉnh số dư đầu kỳ</h2>${logHtml(r.adjustments)}</div>` : ''}
@@ -219,7 +221,7 @@ const ITEMS = [{ id: 'tong-quan', label: 'Tổng quan', icon: 'chart', fn: tongQ
 
 async function boot() {
   let data; try { data = await api('/api/auth/me'); } catch { return renderAuth((await api('/api/auth/hint').catch(() => ({}))).hint); }
-  Object.assign(me, { user: data.user, chain: data.chain, acc: data.acc, leader: data.leader, demo: data.demo, cats: data.cats, chitieu: data.chitieu, nap: data.nap, mua: data.mua, op: data.op, methods: data.methods, branches: data.branches });
+  Object.assign(me, { kho_id: data.kho_id, user: data.user, chain: data.chain, acc: data.acc, leader: data.leader, demo: data.demo, cats: data.cats, chitieu: data.chitieu, nap: data.nap, mua: data.mua, op: data.op, methods: data.methods, branches: data.branches });
   const items = ITEMS.filter(i => (!i.mgr || !me.leader) && (!i.chainOnly || me.chain)), ids = new Set(items.map(i => i.id)), home = items[0].id, tabs = items.slice(0, 4), noMore = items.length <= 4, roleLabel = me.chain ? 'TỔNG' : me.leader ? 'Leader' : me.acc ? 'Kế toán' : 'Quản lý';
   const link = i => `<a href="#/${i.id}" data-id="${i.id}"><span class="ic">${gi(i.icon)}</span><span class="lbl">${esc(i.short || i.label)}</span></a>`;
   const brand = `<a class="brand" href="#/"><img src="/logo.png" alt="Logo Kẻng BBQ"><span><b>Tài Chính CN</b><small>Kẻng BBQ · ${roleLabel}</small></span></a>`;

@@ -22,9 +22,9 @@ export async function seedDemo({ run, q1, hashPw, addDays, today }) {
     await run("insert into tc_expenses (branch_id, date, cat, amount, method, note, user_id, created_at) values (?,?,?,?,'tkchitieu',?,?,?)", b, addDays(today, d), cat, amt, note, uid, at(addDays(today, d)));
   // Kho Tổng là chi nhánh có sẵn (id 9001): doanh thu và chi phí mẫu, Kế Toán được cấp Kho Tổng + Quận 1
   const ketoan = q1("select id from tc_users where username = 'ketoan1'").id; for (const b of [9001, 1]) await run('insert into tc_grants (user_id, branch_id) values (?, ?)', ketoan, b);
-  for (let d = -5; d <= -1; d++) { const day = addDays(today, d); await run('insert into tc_revenue (branch_id, date, cash, transfer, note, user_id, created_at) values (9001, ?, ?, ?, \'\', ?, ?)', day, 2.2e6, 3.8e6, ketoan, at(day));
-    await run("insert into tc_expenses (branch_id, date, cat, amount, method, note, user_id, created_at) values (9001, ?, 'Lương & phụ cấp', 1.2e6, 'tienmat', 'Lương nhân viên kho', ?, ?)", day, ketoan, at(day)); }
+  for (let d = -5; d <= -1; d++) { const day = addDays(today, d); await run("insert into tc_expenses (branch_id, date, cat, amount, method, note, user_id, created_at) values (9001, ?, 'Lương & phụ cấp', 1.2e6, 'tienmat', 'Lương nhân viên kho', ?, ?)", day, ketoan, at(day)); }
   await run("insert into tc_expenses (branch_id, date, cat, amount, method, note, user_id, created_at) values (9001, ?, 'Mặt bằng', 5e6, 'chuyenkhoan', 'Tiền thuê kho', ?, ?)", addDays(today, -5), ketoan, at(addDays(today, -5)));
+  await run('insert into tc_revenue (branch_id, date, cash, transfer, note, user_id, created_at) values (9001, ?, 800000, 0, \'Cho thuê kho lạnh (dịch vụ khác)\', ?, ?)', addDays(today, -2), ketoan, at(addDays(today, -2)));
   const op0 = at(addDays(today, -7)); // số dư đầu kỳ: bắt đầu ghi sổ trước ngày giao dịch mẫu đầu tiên
   for (const [b, c, bk] of [[1, 5e6, 40e6], [2, 3e6, 25e6], [9001, 3e6, 20e6], [0, 0, 2e6]]) { await run('insert into tc_opening (branch_id, start_date, cash, bank, user_id, created_at) values (?,?,?,?,1,?)', b, addDays(today, -7), c, bk, op0);
     await run('insert into tc_opening_log (branch_id, at, user_id, new_start, new_cash, new_bank, reason) values (?,?,1,?,?,?,?)', b, op0, addDays(today, -7), c, bk, ''); }
