@@ -106,14 +106,14 @@ test('số dư đầu kỳ: chỉ tổng nhập/sửa, tính từ ngày bắt đ
   await ql1('POST', '/api/revenue', { date: addD(t, -3), cash: 1000000, transfer: 2000000 }); // trước ngày bắt đầu: bị bỏ khỏi sổ khi đã đặt số dư
   assert.equal((await ql1('POST', '/api/opening', { branch_id: 1, start_date: t, cash: 1, bank: 1 })).status, 403); // quản lý chi nhánh không sửa được
   assert.equal((await lead1('GET', '/api/opening')).status, 403);
-  assert.equal((await admin('POST', '/api/opening', { branch_id: 1, start_date: t, cash: 5000000, bank: 20000000 })).status, 200);
-  assert.equal((await admin('POST', '/api/opening', { branch_id: 0, start_date: t, bank: 3000000 })).status, 200); // quỹ TK chi tiêu
+  assert.equal((await admin('POST', '/api/opening', { branch_id: 1, start_date: t, cash: 5000000, bank: 20000000, fund: 3000000 })).status, 200);
+  assert.equal((await admin('POST', '/api/opening', { branch_id: 0, start_date: t, bank: 1 })).status, 400); // không còn quỹ chung
   assert.equal((await ql1('POST', '/api/revenue', { date: addD(t, -1), cash: 1, transfer: 0 })).status, 400); // trước ngày bắt đầu
   await ql1('POST', '/api/revenue', { date: t, cash: 1000000, transfer: 2000000 }); await ql1('POST', '/api/costs', { date: t, cat: 'Điện nước', amount: 400000, method: 'tienmat' });
   let r = (await admin('GET', '/api/report?period=7')).data, c1 = r.cols.find(c => c.name === 'Q1');
   assert.equal(c1.revenue, 3000000); assert.equal(r.assets.cash, 5000000 + 1000000 - 400000); assert.equal(r.assets.bank, 20000000 + 2000000 + 4200000); assert.equal(r.fund.balance, 3000000);
   assert.equal((await admin('POST', '/api/opening', { branch_id: 1, start_date: t, cash: 5500000, bank: 20000000 })).status, 400); // sửa phải có lý do
-  assert.equal((await admin('POST', '/api/opening', { branch_id: 1, start_date: t, cash: 5500000, bank: 20000000, reason: 'Đếm lại két' })).status, 200);
+  assert.equal((await admin('POST', '/api/opening', { branch_id: 1, start_date: t, cash: 5500000, bank: 20000000, fund: 3000000, reason: 'Đếm lại két' })).status, 200);
   r = (await ql1('GET', '/api/report?period=7')).data; assert.equal(r.assets.cash, 5500000 + 1000000 - 400000);
   const adj = r.adjustments.filter(a => a.branch === 'Q1'); assert.equal(adj.length, 2); assert.equal(adj[0].old_cash, 5000000); assert.equal(adj[0].new_cash, 5500000); assert.equal(adj[0].reason, 'Đếm lại két');
   assert.equal((await ql1('GET', '/api/opening')).data.can_edit, false);
@@ -136,5 +136,16 @@ test('Kế Toán: chỉ thấy và nhập chi nhánh TỔNG cấp (gồm Kho T�
   assert.equal((await admin('POST', '/api/opening', { branch_id: kho.id, start_date: t, cash: 2000000, bank: 8000000 })).status, 200);
   const o = (await kt('GET', '/api/opening')).data; assert.equal(o.can_edit, false); assert.equal(o.rows.length, 2);
   await admin('POST', '/api/grants', { user_id: u.id, branch_ids: [1] }); assert.equal((await kt('GET', '/api/report?period=7')).data.cols.length, 1); // thu quyền thì mất ngay
+  close();
+});
+
+test('TK chi tiêu tách riêng từng chi nhánh: nạp bên này không cộng sang bên kia, không chi được tiền chi nhánh khác', async () => {
+  const { as, close } = await boot(); const ql1 = await as('ql1'), ql2 = await as('ql2'), lead1 = await as('lead1'), admin = await as('admin'), t = today();
+  assert.equal((await ql1('POST', '/api/fund/nap', { date: t, amount: 5000000 })).status, 200);
+  assert.equal((await ql1('GET', '/api/fund')).data.balance, 5000000); assert.equal((await ql2('GET', '/api/fund')).data.balance, 0); assert.equal((await ql2('GET', '/api/fund')).data.rows.length, 0);
+  assert.equal((await ql2('POST', '/api/expenses', { date: t, amount: 1000 })).status, 409); // chi nhánh 2 chưa nạp thì không chi được tiền của chi nhánh 1
+  assert.equal((await lead1('POST', '/api/expenses', { date: t, amount: 2000000 })).status, 200);
+  assert.equal((await lead1('GET', '/api/fund')).data.balance, 3000000);
+  const all = (await admin('GET', '/api/fund')).data; assert.equal(all.balance, 3000000); assert.deepEqual(all.by_branch.filter(b => b.name !== 'Kho Tổng').map(b => b.balance), [3000000, 0]);
   close();
 });

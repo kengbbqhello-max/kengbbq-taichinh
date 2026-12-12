@@ -73,7 +73,7 @@ async function revenueForm(host, done) {
 }
 function spendForm(host, done) { // chi tiêu = chi phí mua hàng, trừ vào TK chi tiêu
   host.innerHTML = `<form id="f"><div class="form-grid">${pickSel()}${dateInput('d')}<p><label for="k">Phân loại</label><select id="k">${me.chitieu.map(c => `<option>${esc(c)}</option>`).join('')}</select></p>${mny('a', 'Số tiền (₫)')}<p><label for="n">Mua gì</label><input id="n" maxlength="300" placeholder="Mua gì, ở đâu"></p><p><button class="primary" style="width:100%">Lưu chi tiêu</button></p></div>
-    <p class="muted" style="margin:10px 0 0">Trừ vào tài khoản chi tiêu dùng chung. Chọn "Mua hàng nhập kho" thì không trừ vào lãi (giá vốn đã tính theo kiểm kho); các phân loại khác được trừ vào lãi.</p></form>`;
+    <p class="muted" style="margin:10px 0 0">Trừ vào tài khoản chi tiêu của chi nhánh. Chọn "Mua hàng nhập kho" thì không trừ vào lãi (giá vốn đã tính theo kiểm kho); các phân loại khác được trừ vào lãi.</p></form>`;
   const f = $('#f', host); bindMoney(f);
   f.onsubmit = safe(async e => { e.preventDefault(); await post('/api/expenses', { branch_id: $('#b', f)?.value, date: $('#d', f).value, cat: $('#k', f).value, amount: mv($('#a', f)), note: $('#n', f).value }); toast('Đã lưu chi tiêu'); done(); });
 }
@@ -114,9 +114,9 @@ function napForm(host, done) { // nạp tiền chi tiêu: trừ ngân hàng củ
 async function chiTieu(el) {
   if (!fl.from) { fl.from = addDays(today(), -29); fl.to = today(); }
   const d = await api(`/api/fund?from=${fl.from}&to=${fl.to}${fl.user ? '&user=' + fl.user : ''}`);
-  el.innerHTML = `<div class="page-head"><div><h1>Chi tiêu</h1><div class="upd">Tài khoản chi tiêu dùng chung: quán nạp tiền vào, leader và quản lý chi ra để mua hàng.</div></div>
+  el.innerHTML = `<div class="page-head"><div><h1>Chi tiêu</h1><div class="upd">Mỗi chi nhánh một tài khoản chi tiêu riêng: quán nạp tiền vào, leader và quản lý chi nhánh đó chi ra để mua hàng.</div></div>
       <div class="row" style="flex:0 0 auto">${canWrite() ? `<button class="primary" id="bs">${ic('cart')} Nhập chi tiêu</button>` : ''}${me.leader ? '' : `<button class="primary" id="bn">${ic('plus')} Nạp tiền chi tiêu</button>`}</div></div>${viewOnly()}
-    <div class="kpis"><div class="tile ${d.balance < 5e6 ? 'warn' : 'accent'}"><div class="kh">${gi('wallet')}<span>Số dư hiện tại</span></div><div class="big">${vnd(d.balance)}</div></div>
+    <div class="kpis"><div class="tile ${d.balance < 5e6 ? 'warn' : 'accent'}"><div class="kh">${gi('wallet')}<span>Số dư hiện tại</span></div><div class="big">${vnd(d.balance)}</div><div class="muted">${d.by_branch.map(b => `${esc(b.name)}: ${vnd(b.balance)}`).join('<br>')}</div></div>
       ${me.leader ? '' : `<div class="tile"><div class="kh">${gi('up')}<span>Tổng đã nạp</span></div><div class="big">${vnd(d.nap_total)}</div></div><div class="tile"><div class="kh">${gi('down')}<span>Tổng đã chi</span></div><div class="big">${vnd(d.spent_total)}</div></div>`}</div>
     <div class="card"><h2>${gi('table')} Lịch sử chi tiêu</h2>
       <div class="toolbar"><label>Từ <input type="date" id="ff" value="${fl.from}" max="${today()}"></label><label>đến <input type="date" id="ft" value="${fl.to}" max="${today()}"></label>
@@ -176,7 +176,7 @@ async function baoCao(el) {
         <li><div><b>Tiền ngân hàng</b><div class="muted">thu chuyển khoản − chi chuyển khoản (gồm nạp tiền chi tiêu)</div></div><b>${v(a.bank)}</b></li>
         ${a.fund != null ? `<li><div><b>Tài khoản chi tiêu</b></div><b>${v(a.fund)}</b></li>` : ''}<li><div><b>Hàng tồn kho</b><div class="muted">theo giá nhập</div></div><b>${v(a.stock)}</b></li>
         <li class="sum"><div><b>Tổng tài sản ghi nhận</b></div><b>${a.stock == null ? '<span class="muted">Chưa có</span>' : vnd(a.cash + a.bank + (a.fund || 0) + a.stock)}</b></li></ul>
-        ${r.debts ? '<p class="muted" style="margin:10px 0 0">Tiền bán hàng của Kho Tổng tính hoàn toàn là chuyển khoản, cộng vào tiền ngân hàng từ ngày bắt đầu ghi sổ của Kho (Kho Tổng chỉ cho xem tối đa 90 ngày gần nhất).</p>' : ''}${r.chain ? '' : '<p class="muted" style="margin:10px 0 0">Đang xem một chi nhánh: tài khoản chi tiêu là quỹ chung nên không tách theo chi nhánh. Chọn "Cả chuỗi" để xem đủ.</p>'}</div>`;
+        ${r.debts ? '<p class="muted" style="margin:10px 0 0">Tiền bán hàng của Kho Tổng tính hoàn toàn là chuyển khoản, cộng vào tiền ngân hàng từ ngày bắt đầu ghi sổ của Kho (Kho Tổng chỉ cho xem tối đa 90 ngày gần nhất).</p>' : ''}</div>`;
   el.innerHTML = `<div class="page-head"><div><h1>Báo cáo tài chính</h1><div class="upd">${dmyFull(r.from)} đến ${dmyFull(r.to)}</div></div><div class="row" style="flex:0 0 auto">${perSelect()}<button id="xl">${ic('save')} Xuất Excel</button></div></div>
     ${!r.kho_ok ? `<div class="notice bad">${ic('alert')} ${esc(r.kho_error)}. Các dòng cần kiểm kho hiện "Chưa có".</div>` : ''}
     ${r.adjustments.length ? `<div class="card"><h2>${gi('alert')} Điều chỉnh số dư đầu kỳ</h2>${logHtml(r.adjustments)}</div>` : ''}
@@ -188,22 +188,22 @@ async function baoCao(el) {
 
 // ================= SỐ DƯ ĐẦU KỲ (chỉ quản lý chuỗi nhập và sửa) =================
 const logHtml = log => log.length ? `<div class="table-wrap"><table><thead><tr><th>Lúc</th><th>Mục</th><th>Trước</th><th>Sau</th><th>Lý do</th><th>Người sửa</th></tr></thead><tbody>${log.map(l => {
-  const sd = (st, c, b, fund) => st == null ? '<span class="muted">chưa có</span>' : `từ ${dmyFull(st)} · ${fund ? '' : 'mặt ' + vnd(c) + ' · '}${fund ? 'quỹ ' : 'NH '}${vnd(b)}`;
-  return `<tr><td>${dmyFull(l.at.slice(0, 10))} ${hm(l.at)}</td><td>${esc(l.branch)}</td><td>${sd(l.old_start, l.old_cash, l.old_bank, !l.branch_id)}</td><td>${sd(l.new_start, l.new_cash, l.new_bank, !l.branch_id)}</td><td>${esc(l.reason || 'Nhập lần đầu')}</td><td>${esc(l.by_name || '')}</td></tr>`; }).join('')}</tbody></table></div>` : '<p class="empty">Chưa có lần nhập hay sửa nào.</p>';
-function openForm(row, fund, done) { // fund: quỹ TK chi tiêu (chỉ một số dư); ngược lại một chi nhánh (tiền mặt + ngân hàng)
-  const d = modal(`<h2>Số dư đầu kỳ: ${esc(fund ? 'Quỹ TK chi tiêu' : row.name)}</h2><form id="f"><div class="form-grid"><p><label for="s">Ngày bắt đầu ghi sổ</label><input id="s" type="date" value="${row.start_date || today()}" max="${today()}" required></p>
-    ${fund ? '' : mny('c', 'Tiền mặt tại quán (₫)')}${mny('b', fund ? 'Số dư quỹ chi tiêu (₫)' : 'Tiền ngân hàng của quán (₫)')}<p><label for="r">Lý do ${row.start_date ? '(bắt buộc khi sửa)' : '(không bắt buộc)'}</label><input id="r" maxlength="300" ${row.start_date ? 'required' : ''} placeholder="Ví dụ: đối chiếu sao kê ngân hàng"></p></div>
+  const sd = (st, c, b, f) => st == null ? '<span class="muted">chưa có</span>' : `từ ${dmyFull(st)} · mặt ${vnd(c)} · NH ${vnd(b)} · quỹ ${vnd(f)}`;
+  return `<tr><td>${dmyFull(l.at.slice(0, 10))} ${hm(l.at)}</td><td>${esc(l.branch)}</td><td>${sd(l.old_start, l.old_cash, l.old_bank, l.old_fund)}</td><td>${sd(l.new_start, l.new_cash, l.new_bank, l.new_fund)}</td><td>${esc(l.reason || 'Nhập lần đầu')}</td><td>${esc(l.by_name || '')}</td></tr>`; }).join('')}</tbody></table></div>` : '<p class="empty">Chưa có lần nhập hay sửa nào.</p>';
+function openForm(row, done) {
+  const d = modal(`<h2>Số dư đầu kỳ: ${esc(row.name)}</h2><form id="f"><div class="form-grid"><p><label for="s">Ngày bắt đầu ghi sổ</label><input id="s" type="date" value="${row.start_date || today()}" max="${today()}" required></p>
+    ${mny('c', 'Tiền mặt tại quán (₫)')}${mny('b', 'Tiền ngân hàng của quán (₫)')}${mny('q', 'Quỹ TK chi tiêu của chi nhánh (₫)')}<p><label for="r">Lý do ${row.start_date ? '(bắt buộc khi sửa)' : '(không bắt buộc)'}</label><input id="r" maxlength="300" ${row.start_date ? 'required' : ''} placeholder="Ví dụ: đối chiếu sao kê ngân hàng"></p></div>
     <p class="muted">Giao dịch trước ngày bắt đầu không nhập được nữa; từ ngày này trở đi số liệu cộng thêm vào số dư. Mỗi lần sửa được ghi lại và hiện ở báo cáo.</p><div class="row"><button type="button" data-close>Hủy</button><button class="primary">Lưu</button></div></form>`, 'dlg-sm');
-  const f = $('#f', d); bindMoney(f); if ($('#c', f)) $('#c', f).value = row.cash ? row.cash.toLocaleString('vi-VN') : ''; $('#b', f).value = row.bank ? row.bank.toLocaleString('vi-VN') : '';
-  f.onsubmit = safe(async e => { e.preventDefault(); await post('/api/opening', { branch_id: fund ? 0 : row.id, start_date: $('#s', f).value, cash: $('#c', f) ? mv($('#c', f)) : 0, bank: mv($('#b', f)), reason: $('#r', f).value }); d.close(); toast('Đã lưu số dư đầu kỳ'); done(); });
+  const f = $('#f', d); bindMoney(f); setMny($('#c', f), row.cash); setMny($('#b', f), row.bank); setMny($('#q', f), row.fund);
+  f.onsubmit = safe(async e => { e.preventDefault(); await post('/api/opening', { branch_id: row.id, start_date: $('#s', f).value, cash: mv($('#c', f)), bank: mv($('#b', f)), fund: mv($('#q', f)), reason: $('#r', f).value }); d.close(); toast('Đã lưu số dư đầu kỳ'); done(); });
 }
 async function soDuDauKy(el) {
-  const d = await api('/api/opening'), rows = d.rows.map(x => ({ ...x, fund: false })), all = d.fund ? [...rows, { id: 0, name: 'Quỹ TK chi tiêu (chung cả chuỗi)', ...d.fund, cash: 0, fund: true }] : rows;
+  const d = await api('/api/opening'), all = d.rows;
   el.innerHTML = `<div class="page-head"><div><h1>Số dư đầu kỳ</h1><div class="upd">Số tiền có sẵn khi bắt đầu ghi sổ; từ ngày bắt đầu, giao dịch được cộng trừ tiếp vào đây. ${d.can_edit ? 'Chỉ quản lý chuỗi được nhập và sửa.' : 'Chỉ quản lý chuỗi được sửa.'}</div></div></div>
-    <div class="card"><div class="table-wrap"><table><thead><tr><th>Mục</th><th>Bắt đầu ghi sổ</th><th class="num">Tiền mặt</th><th class="num">Ngân hàng / quỹ</th><th></th></tr></thead><tbody>${all.map(x => `<tr><td>${esc(x.name)}</td><td>${x.start_date ? dmyFull(x.start_date) : '<span class="badge warn">Chưa nhập</span>'}</td><td class="num">${x.fund ? '' : vnd(x.cash)}</td><td class="num"><b>${vnd(x.bank)}</b></td>
+    <div class="card"><div class="table-wrap"><table><thead><tr><th>Mục</th><th>Bắt đầu ghi sổ</th><th class="num">Tiền mặt</th><th class="num">Ngân hàng</th><th class="num">Quỹ chi tiêu</th><th></th></tr></thead><tbody>${all.map(x => `<tr><td>${esc(x.name)}</td><td>${x.start_date ? dmyFull(x.start_date) : '<span class="badge warn">Chưa nhập</span>'}</td><td class="num">${vnd(x.cash)}</td><td class="num">${vnd(x.bank)}</td><td class="num">${vnd(x.fund)}</td>
       <td>${d.can_edit ? `<button data-e="${x.id}">${x.start_date ? 'Sửa' : 'Nhập'}</button>` : ''}</td></tr>`).join('')}</tbody></table></div></div>
     <div class="card"><h2>${gi('table')} Lịch sử nhập và sửa</h2>${logHtml(d.log)}</div>`;
-  $$('[data-e]', el).forEach(b => b.onclick = () => { const x = all.find(y => String(y.id) === b.dataset.e); openForm(x, x.fund, () => soDuDauKy(el)); });
+  $$('[data-e]', el).forEach(b => b.onclick = () => { const x = all.find(y => String(y.id) === b.dataset.e); openForm(x, () => soDuDauKy(el)); });
 }
 
 // ================= PHÂN QUYỀN KẾ TOÁN (chỉ TỔNG) =================
@@ -263,7 +263,7 @@ function changePassword() {
 function renderAuth(hint) {
   document.body.className = 'auth';
   document.body.innerHTML = `<section class="auth-hero"><img src="/logo.png" alt="Logo Kẻng BBQ"><div class="name">Tài Chính CN</div><div class="sub">Kẻng BBQ · thu chi và báo cáo tài chính từng chi nhánh</div>
-    <ul><li>${gi('cash')} Theo dõi tiền mặt và chuyển khoản</li><li>${gi('wallet')} Tài khoản chi tiêu dùng chung cho leader</li><li>${gi('table')} Lãi gộp, lãi ròng, trị giá tồn kho tự động</li></ul></section>
+    <ul><li>${gi('cash')} Theo dõi tiền mặt và chuyển khoản</li><li>${gi('wallet')} Tài khoản chi tiêu riêng từng chi nhánh</li><li>${gi('table')} Lãi gộp, lãi ròng, trị giá tồn kho tự động</li></ul></section>
     <section class="auth-pane"><div style="width:min(400px,100%)"><form class="card" id="f" style="padding:30px"><h1>Đăng nhập</h1><p class="muted" style="margin-top:0">Dành cho quản lý và leader chi nhánh, quản lý chuỗi.</p>
     <p><label for="u">Tên đăng nhập</label><input id="u" autocomplete="username" required autofocus></p><p><label for="p">Mật khẩu</label><input id="p" type="password" autocomplete="current-password" required></p>
     <button class="primary" style="width:100%;padding:14px;margin-top:6px">Đăng nhập</button>${hint ? `<p class="demo-hint">${ic('alert')} ${esc(hint)}</p>` : ''}</form></div></section>`;

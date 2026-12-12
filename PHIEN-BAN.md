@@ -24,3 +24,8 @@
 | v6.2 (duyệt) | 2026-12-12 | Người dùng đã duyệt v6.2 trên demo, chờ deploy (chạy /deployall khi sẵn sàng). Cần port src/cloud (Kế Toán, phân quyền, số dư đầu kỳ, Kho Tổng) trước khi lên web. Hub 10.3.0 đi kèm. |
 
 | v6.2 (cloud) | 2026-12-12 | Bản cloud (src/cloud, Postgres) đã sinh lại từ v6.2 bằng cong-cu-chuyen-cloud/convert-tc.mjs (sửa bộ chuyển: bỏ Kho khỏi cảnh báo thiếu doanh thu, thêm KHOTONG vào import). 7/7 test cloud (PGlite). Không có bảng mới so với supabase/03-ke-toan-kho-tong.sql (01, 02, 03 chạy theo thứ tự). Chưa deploy. Bản sao trước: keng-taichinh-cloud-v6-backup. Điều kiện để Kho có số: Kho Tổng trên cloud phải có /internal/summary (hiện chưa có). |
+
+| v6.2 (cloud, cập nhật) | 2026-12-12 | Kiểm tra lại: Kho Tổng cloud (quan-ly-cua-hang/src/cloud/summary.js, admin.js) ĐÃ có /internal/summary đủ các chỉ số TÀI CHÍNH cần (doanh thu, lợi nhuận gộp, tồn kho, hủy, khách nợ, nợ nhà cung cấp, biểu đồ doanh thu theo ngày) và TÀI CHÍNH cloud trỏ sẵn https://kengbbq-tongkho.pages.dev. Chỉ cần deploy lại Kho Tổng và đặt SYNC_SECRET cho nó. |
+
+
+| v6.3 | 2026-12-12 | Sửa lỗi quỹ chi tiêu chung: TK chi tiêu tách riêng từng chi nhánh (nạp, chi, số dư, lịch sử, người chi, cảnh báo, báo cáo tài sản). Số dư đầu kỳ của quỹ nhập theo chi nhánh (bỏ quỹ chung; giá trị quỹ chung cũ nếu có không tự chia). Chi nhánh đã chi nhiều hơn phần mình nạp sẽ hiện số dư âm. Bản cloud đã sinh lại, cần chạy supabase/04-quy-chi-tieu-theo-chi-nhanh.sql trước khi deploy. 8/8 test máy, 8/8 test cloud. Chưa deploy. Bản sao trước: keng-taichinh-v62-backup. |

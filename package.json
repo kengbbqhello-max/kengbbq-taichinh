@@ -1,6 +1,6 @@
 {
   "name": "keng-taichinh",
-  "version": "6.2.0",
+  "version": "6.3.0",
   "private": true,
   "description": "TÀI CHÍNH (Kẻng BBQ): thu chi tiền mặt/chuyển khoản, tài khoản chi tiêu, báo cáo lãi gộp, lãi ròng, trị giá tồn kho theo chi nhánh.",
   "type": "module",

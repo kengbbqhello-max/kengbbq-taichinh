@@ -9,7 +9,7 @@ import { createApp } from '../src/cloud/app.js';
 export async function newPg() {
   const pg = new PGlite({ extensions: { pgcrypto }, parsers: pgliteParsers });
   await pg.exec('create schema extensions; set search_path = public, extensions;');
-  for (const f of ['01-tao-bang-tc.sql', '02-so-du-dau-ky.sql', '03-ke-toan-kho-tong.sql']) await pg.exec(readFileSync(new URL('../supabase/' + f, import.meta.url), 'utf8'));
+  for (const f of ['01-tao-bang-tc.sql', '02-so-du-dau-ky.sql', '03-ke-toan-kho-tong.sql', '04-quy-chi-tieu-theo-chi-nhanh.sql']) await pg.exec(readFileSync(new URL('../supabase/' + f, import.meta.url), 'utf8'));
   return pg;
 }
 export const toHttp = (app, db) => http.createServer(async (req, res) => {

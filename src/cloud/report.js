@@ -67,20 +67,22 @@ export async function buildReport({ q, branches, ids, from, to, today, kho, khoC
   const days = await q(`select date, sum(cash) cash, sum(transfer) transfer from tc_revenue where branch_id in (${list}) and date between ? and ? ${SINCE('tc_revenue')} group by date order by date`, from, to);
   const kd = ids.includes(KHOTONG.id) ? kho.rows.get(KHOTONG.name) : null;
   if (kd) { const st = opens.get(KHOTONG.id)?.start_date || ''; for (const [d, x] of kd.daily) if (x && d >= from && d <= to && d >= st) { const row = days.find(r => r.date === d); if (row) row.transfer += x; else days.push({ date: d, cash: 0, transfer: x }); } days.sort((a, b) => a.date.localeCompare(b.date)); }
-  const all = (await q('select count(*) n from tc_branches where active = 1'))[0].n === br.length, nap = (await q('select coalesce(sum(amount), 0) v from tc_fund'))[0].v;
+  const all = (await q('select count(*) n from tc_branches where active = 1'))[0].n === br.length, nap = (await q(`select coalesce(sum(f.amount), 0) v from tc_fund f join tc_expenses e on e.id = f.exp_id where e.branch_id in (${list})`))[0].v;
   const cum = (await q(`select coalesce((select sum(cash) from tc_revenue where branch_id in (${list}) and date <= ? ${SINCE('tc_revenue')}), 0) rc, coalesce((select sum(transfer) from tc_revenue where branch_id in (${list}) and date <= ? ${SINCE('tc_revenue')}), 0) rt,
     coalesce((select sum(amount) from tc_expenses where branch_id in (${list}) and method = 'tienmat' and date <= ? ${SINCE('tc_expenses')}), 0) ec, coalesce((select sum(amount) from tc_expenses where branch_id in (${list}) and method = 'chuyenkhoan' and date <= ? ${SINCE('tc_expenses')}), 0) eb`, today, today, today, today))[0];
-  const fundBal = await fundBalance(q), nameOf = new Map([[0, 'Quỹ TK chi tiêu'], ...branches.map(b => [b.id, b.name])]);
-  // Các lần nhập/sửa số dư đầu kỳ hiện ngay trong báo cáo (chi nhánh đang xem; xem cả chuỗi thì thêm quỹ TK chi tiêu).
-  const adjustments = (await q(`select l.*, u.name by_name from tc_opening_log l left join tc_users u on u.id = l.user_id where l.branch_id in (${list}${all ? ',0' : ''}) order by l.id desc limit 30`)).map(l => ({ ...l, branch: nameOf.get(l.branch_id) || '' }));
-  return { from, to, debts: kd ? { receivable: kd.receivable, payable: kd.payable } : null, adjustments, fund_open: all ? (await q('select * from tc_opening where branch_id = 0'))[0] || null : null, kho_ok: kho.ok && !(kho.warn && ids.includes(KHOTONG.id)), kho_error: kho.ok ? (ids.includes(KHOTONG.id) ? kho.warn || '' : '') : kho.error, cols, total, days, chain: all,
-    fund: { balance: fundBal, nap_period: (await q('select coalesce(sum(amount), 0) v from tc_fund where date between ? and ?', from, to))[0].v, nap_total: nap },
+  const fundBal = await fundBalance(q, ids), nameOf = new Map(branches.map(b => [b.id, b.name]));
+  // Các lần nhập/sửa số dư đầu kỳ hiện ngay trong báo cáo (chi nhánh đang xem).
+  const adjustments = (await q(`select l.*, u.name by_name from tc_opening_log l left join tc_users u on u.id = l.user_id where l.branch_id in (${list}) order by l.id desc limit 30`)).map(l => ({ ...l, branch: nameOf.get(l.branch_id) || '' }));
+  return { from, to, debts: kd ? { receivable: kd.receivable, payable: kd.payable } : null, adjustments, kho_ok: kho.ok && !(kho.warn && ids.includes(KHOTONG.id)), kho_error: kho.ok ? (ids.includes(KHOTONG.id) ? kho.warn || '' : '') : kho.error, cols, total, days, chain: all,
+    fund: { balance: fundBal, nap_period: (await q(`select coalesce(sum(f.amount), 0) v from tc_fund f join tc_expenses e on e.id = f.exp_id where e.branch_id in (${list}) and f.date between ? and ?`, from, to))[0].v, nap_total: nap },
     // shortcut: doanh thu bán hàng của Kho cộng vào ngân hàng từ ngày bắt đầu ghi sổ, nhưng Kho Tổng chỉ trả tối đa 90 ngày gần nhất; sổ dài hơn thì cần số liệu thêm
-    assets: { cash: total.open_cash + cum.rc - cum.ec, bank: total.open_bank + cum.rt - cum.eb + (kd && khoCum ? [...khoCum].filter(([d, x]) => d <= today && d >= (opens.get(KHOTONG.id)?.start_date || '')).reduce((t, [, x]) => t + x, 0) : 0), fund: all ? fundBal : null, stock: okAll ? sum('stock') : null } };
+    assets: { cash: total.open_cash + cum.rc - cum.ec, bank: total.open_bank + cum.rt - cum.eb + (kd && khoCum ? [...khoCum].filter(([d, x]) => d <= today && d >= (opens.get(KHOTONG.id)?.start_date || '')).reduce((t, [, x]) => t + x, 0) : 0), fund: fundBal, stock: okAll ? sum('stock') : null } };
 }
-// Chi tiêu từ TK chi tiêu lấy từ quỹ chung; số dư = tổng nạp − tổng đã chi bằng TK chi tiêu (mọi chi nhánh).
-export const fundBalance = async q => { const o = (await q('select start_date s, bank b from tc_opening where branch_id = 0'))[0] || { s: '', b: 0 }; // quỹ chung: số dư đầu kỳ + nạp − chi, chỉ tính từ ngày bắt đầu
-  return o.b + (await q("select coalesce((select sum(amount) from tc_fund where date >= ?), 0) - coalesce((select sum(amount) from tc_expenses where method = 'tkchitieu' and date >= ?), 0) v", o.s, o.s))[0].v; };
+// TK chi tiêu tách riêng từng chi nhánh: số dư = số dư đầu kỳ + nạp − chi của chi nhánh đó, tính từ ngày bắt đầu ghi sổ. Lần nạp thuộc chi nhánh của khoản chi phí đi kèm (fund.exp_id).
+export const fundBalance = async (q, ids) => { const list = (ids.length ? ids : [0]).join(',');
+  return (await q(`select coalesce((select sum(fund) from tc_opening where branch_id in (${list})), 0)
+    + coalesce((select sum(f.amount) from tc_fund f join tc_expenses e on e.id = f.exp_id where e.branch_id in (${list}) and f.date >= coalesce((select start_date from tc_opening o where o.branch_id = e.branch_id), '')), 0)
+    - coalesce((select sum(amount) from tc_expenses where branch_id in (${list}) and method = 'tkchitieu' ${SINCE('tc_expenses')}), 0) v`))[0].v; };
 
 function finish(c) {
   c.cogs = c.cogs_ok ? c.cogs_used + c.cogs_waste : null; // giá vốn = xuất dùng (kiểm kho) + hàng hủy đã duyệt
@@ -96,7 +98,7 @@ export async function financeSummary({ q, branches, today, days, branch, kho }) 
   const dates = Array.from({ length: days }, (_, i) => addDays(from, i)), byDay = new Map(r.days.map(d => [d.date, d])), alerts = [];
   const miss = []; for (const c of r.cols) if (c.id !== KHOTONG.id && !(await q('select 1 from tc_revenue where branch_id = ? and date = ?', c.id, addDays(today, -1))).length) miss.push(c);
   if (miss.length) alerts.push({ level: 'warn', text: `${miss.length} chi nhánh chưa nhập doanh thu hôm qua: ${miss.map(c => c.name).join(', ')}` });
-  if (r.fund.balance < 5e6) alerts.push({ level: r.fund.balance < 0 ? 'bad' : 'warn', text: `Tài khoản chi tiêu còn ${r0(r.fund.balance).toLocaleString('vi-VN')} ₫, cần nạp thêm` });
+  for (const c of r.cols) { const bal = await fundBalance(q, [c.id]); if (bal < 5e6 && (c.id !== KHOTONG.id || bal < 0)) alerts.push({ level: bal < 0 ? 'bad' : 'warn', text: `TK chi tiêu ${c.name} còn ${r0(bal).toLocaleString('vi-VN')} ₫, cần nạp thêm` }); }
   if (t.net != null && t.net < 0) alerts.push({ level: 'bad', text: `Lãi ròng ${days} ngày đang âm (${r0(t.net).toLocaleString('vi-VN')} ₫)` });
   if (!r.kho_ok) alerts.push({ level: 'warn', text: r.kho_error });
   const k = (label, value, fmt) => ({ label, value: typeof value === 'number' ? r0(value) : value, ...(fmt ? { fmt } : {}) });
