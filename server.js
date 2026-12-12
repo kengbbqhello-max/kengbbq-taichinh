@@ -102,8 +102,9 @@ export function createApp({ dbPath = ':memory:', demo = false, seed, syncSecret 
   R('GET', '/api/report', async ({ user, req, query }) => {
     needMgr(user); const ids = scopeIds(user, req, query), t = todayStr(), p = periodRange(['7', '30', '90', 'thang'].includes(query.period) ? query.period : '7', t);
     const ks = q1('select start_date s from opening where branch_id = ?', KHOTONG.id)?.s, cumDays = ks ? Math.min(90, Math.max(1, Math.round((Date.parse(t) - Date.parse(ks)) / 86400e3) + 1)) : 90;
-    const khoCum = ids.includes(KHOTONG.id) ? (await kho(cumDays)).rows.get(KHOTONG.name)?.daily : null; // doanh thu Kho từ ngày bắt đầu ghi sổ đến nay, để cộng vào tiền ngân hàng
-    return { ...buildReport({ q, branches: activeBranches(), ids, from: p.from, to: p.to, today: t, kho: await kho(p.days), khoCum }), period: query.period || '7', today: t };
+    const [khoNow, khoAll] = await Promise.all([kho(p.days), ids.includes(KHOTONG.id) ? kho(cumDays) : null]);
+    const khoCum = khoAll ? khoAll.rows.get(KHOTONG.name)?.daily : null; // doanh thu Kho từ ngày bắt đầu ghi sổ đến nay, để cộng vào tiền ngân hàng
+    return { ...buildReport({ q, branches: activeBranches(), ids, from: p.from, to: p.to, today: t, kho: khoNow, khoCum }), period: query.period || '7', today: t };
   });
 
   // doanh thu: mỗi chi nhánh một dòng mỗi ngày, nhập lại cùng ngày thì ghi đè

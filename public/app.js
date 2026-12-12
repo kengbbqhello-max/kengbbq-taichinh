@@ -37,8 +37,18 @@ function revChart(r) {
 }
 
 // ================= TỔNG QUAN =================
-async function tongQuan(el) {
-  const r = await api('/api/report?period=' + per), t = r.total, tile = (icon, label, val, sub, cls = '') => `<div class="tile ${cls}"><div class="kh">${gi(icon)}<span>${label}</span></div><div class="big">${val}</div><div class="muted">${sub || '&nbsp;'}</div></div>`;
+// Hiện ngay số lần trước, rồi vẽ lại bằng số mới. painting đổi khi người dùng chuyển trang để số cũ không đè trang khác.
+let painting = 0;
+async function withReport(el, paint) {
+  const url = '/api/report?period=' + per, key = 'swr:' + me.user.id + ':' + (localStorage.getItem('nv-branch') || '') + ':' + url, n = ++painting, old = localStorage.getItem(key);
+  if (old) { paint(JSON.parse(old)); el.insertAdjacentHTML('afterbegin', '<div class="notice">Đang cập nhật số liệu…</div>'); }
+  const r = await api(url); if (n !== painting) return;
+  try { localStorage.setItem(key, JSON.stringify(r)); } catch {}
+  paint(r);
+}
+const tongQuan = el => withReport(el, r => paintTongQuan(el, r));
+function paintTongQuan(el, r) {
+  const t = r.total, tile = (icon, label, val, sub, cls = '') => `<div class="tile ${cls}"><div class="kh">${gi(icon)}<span>${label}</span></div><div class="big">${val}</div><div class="muted">${sub || '&nbsp;'}</div></div>`;
   const share = t.rev_cash + t.rev_transfer ? Math.round(t.rev_cash / (t.rev_cash + t.rev_transfer) * 100) : 0;
   el.innerHTML = `<div class="page-head"><div><h1>Tổng quan tài chính</h1><div class="upd">${dmyFull(r.from)} đến ${dmyFull(r.to)}</div></div><div class="row" style="flex:0 0 auto">${perSelect()}</div></div>${viewOnlyTong()}
     <div class="quick">${canWrite() ? `<button class="primary" data-q="rev">${ic('cash')} Nhập doanh thu</button>` : ''}<button class="primary" data-q="cost">${ic('receipt')} Nhập Chi Phí</button>${canWrite() ? `<button class="primary" data-q="spend">${ic('cart')} Nhập chi tiêu</button>` : ''}</div>
@@ -163,8 +173,9 @@ function matrix(t, r) {
 const cellHtml = (x, kind) => kind === 'pct' ? pc(x) : v(x);
 const table = (m, extra = '') => `<div class="table-wrap"><table><thead><tr><th></th>${m.cols.map(c => `<th class="num">${esc(c.name)}</th>`).join('')}</tr></thead><tbody>${m.rows.map(r => `<tr class="${r.kind === 'sum' ? 'sum' : r.kind === 'sub' ? 'sub' : ''}"><td>${esc(r.label)}</td>${r.vals.map(x => `<td class="num">${cellHtml(x, r.kind)}</td>`).join('')}</tr>`).join('')}${extra}</tbody></table></div>`;
 
-async function baoCao(el) {
-  const r = await api('/api/report?period=' + per), m = matrix(tab, r), t = r.total, a = r.assets;
+const baoCao = el => withReport(el, r => paintBaoCao(el, r));
+function paintBaoCao(el, r) {
+  const m = matrix(tab, r), t = r.total, a = r.assets;
   const body = tab === 'kqkd' ? `<div class="card"><h2>${gi('table')} Báo cáo kết quả kinh doanh</h2><p class="muted" style="margin-top:-4px">Doanh thu − giá vốn = lãi gộp; lãi gộp − chi phí vận hành = lãi ròng. Giá vốn tự lấy từ kiểm kho (xuất dùng + hàng hủy đã duyệt).</p>${table(m)}
       <p class="muted" style="margin:10px 0 0">Mua hàng nhập kho trong kỳ: <b>${vnd(t.purchases)}</b>. Khoản này không cộng vào chi phí vì đã tính vào giá vốn khi hàng được xuất dùng.</p></div>`
     : tab === 'dongtien' ? `<div class="card"><h2>${gi('cash')} Báo cáo dòng tiền</h2><p class="muted" style="margin-top:-4px">Theo ngày thực thu, thực chi. Tách tiền mặt, ngân hàng và tài khoản chi tiêu.</p>${table(m)}
@@ -246,6 +257,7 @@ async function boot() {
   });
   sh?.addEventListener('click', e => { if (e.target.closest('a')) sh.close(); });
   async function route() {
+    painting++;
     let id = location.hash.replace(/^#\/?/, '').split('?')[0];
     if (!ids.has(id)) { if (id) return (location.hash = '#/' + home); id = home; }
     $$('[data-id]').forEach(a => a.classList.toggle('on', a.dataset.id === id));
@@ -261,6 +273,7 @@ function changePassword() {
   $('#f', d).onsubmit = safe(async e => { e.preventDefault(); await post('/api/auth/password', { old_password: $('#a', d).value, new_password: $('#b', d).value }); d.close(); toast('Đã đổi mật khẩu'); });
 }
 function renderAuth(hint) {
+  Object.keys(localStorage).filter(k => k.startsWith('swr:')).forEach(k => localStorage.removeItem(k));
   document.body.className = 'auth';
   document.body.innerHTML = `<section class="auth-hero"><img src="/logo.png" alt="Logo Kẻng BBQ"><div class="name">Tài Chính CN</div><div class="sub">Kẻng BBQ · thu chi và báo cáo tài chính từng chi nhánh</div>
     <ul><li>${gi('cash')} Theo dõi tiền mặt và chuyển khoản</li><li>${gi('wallet')} Tài khoản chi tiêu riêng từng chi nhánh</li><li>${gi('table')} Lãi gộp, lãi ròng, trị giá tồn kho tự động</li></ul></section>

@@ -21,7 +21,7 @@ export async function seedDemo({ run, q1, hashPw, addDays, today }) {
   for (const [b, d, amt, cat, note, uid] of [[1, -5, 3.2e6, 'Rau Củ Quả', 'Rau củ mua chợ', 3], [2, -4, 2.4e6, 'Gia Vị', 'Gia vị, nước sốt', 5], [1, -3, 4.1e6, 'Mua hàng nhập kho', 'Hải sản mua gấp cuối tuần', 3], [2, -1, 1.7e6, 'Khác', 'Túi, khăn giấy', 5]])
     await run("insert into tc_expenses (branch_id, date, cat, amount, method, note, user_id, created_at) values (?,?,?,?,'tkchitieu',?,?,?)", b, addDays(today, d), cat, amt, note, uid, at(addDays(today, d)));
   // Kho Tổng là chi nhánh có sẵn (id 9001): doanh thu và chi phí mẫu, Kế Toán được cấp Kho Tổng + Quận 1
-  const ketoan = q1("select id from tc_users where username = 'ketoan1'").id; for (const b of [9001, 1]) await run('insert into tc_grants (user_id, branch_id) values (?, ?)', ketoan, b);
+  const ketoan = (await q1("select id from tc_users where username = 'ketoan1'")).id; for (const b of [9001, 1]) await run('insert into tc_grants (user_id, branch_id) values (?, ?)', ketoan, b);
   for (let d = -5; d <= -1; d++) { const day = addDays(today, d); await run("insert into tc_expenses (branch_id, date, cat, amount, method, note, user_id, created_at) values (9001, ?, 'Lương & phụ cấp', 1.2e6, 'tienmat', 'Lương nhân viên kho', ?, ?)", day, ketoan, at(day)); }
   await run("insert into tc_expenses (branch_id, date, cat, amount, method, note, user_id, created_at) values (9001, ?, 'Mặt bằng', 5e6, 'chuyenkhoan', 'Tiền thuê kho', ?, ?)", addDays(today, -5), ketoan, at(addDays(today, -5)));
   await run('insert into tc_revenue (branch_id, date, cash, transfer, note, user_id, created_at) values (9001, ?, 800000, 0, \'Cho thuê kho lạnh (dịch vụ khác)\', ?, ?)', addDays(today, -2), ketoan, at(addDays(today, -2)));

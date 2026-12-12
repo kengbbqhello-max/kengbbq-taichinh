@@ -36,7 +36,8 @@ async function fetchTong(base, secret, days, fetchFn) {
   return { used: r0(rev - profit), waste: r0(waste), stock: r0(stock), daily, receivable: r0(recv), payable: r0(pay) };
 }
 export async function fetchKho(base, secret, days, fetchFn = fetch, tongUrl = '') {
-  const key = base + '|' + tongUrl + '|' + days, hit = fetchFn === fetch ? cache.get(key) : null; if (hit && Date.now() - hit.t < 30e3) return hit.v;
+  const key = base + '|' + tongUrl + '|' + days, hit = fetchFn === fetch ? cache.get(key) : null; if (hit && Date.now() - hit.t < 60e3) return hit.v;
+  const tong = tongUrl ? Promise.resolve().then(async () => await fetchTong(tongUrl, secret, days, fetchFn)) : null; tong?.catch(() => {}); // gọi Kho Tổng song song với Kiểm kho
   let v;
   try {
     const res = await fetchFn(base.replace(/\/$/, '') + '/internal/summary?days=' + days, { headers: { 'X-Sync-Secret': secret }, signal: AbortSignal.timeout(6000) });
@@ -44,7 +45,7 @@ export async function fetchKho(base, secret, days, fetchFn = fetch, tongUrl = ''
     const t = (j.tables || []).find(x => x.title === 'Theo chi nhánh'); if (!t) throw new Error('KIỂM KHO CN trả dữ liệu không đúng định dạng');
     v = { ok: true, rows: new Map(t.rows.map(r => [r[0], { waste: r0(cell(r[2])), used: r0(cell(r[3])), stock: r0(cell(r[4])) }])) };
   } catch (e) { v = { ok: false, error: 'Chưa đọc được dữ liệu từ KIỂM KHO CN (' + (e.message || e) + ')', rows: new Map() }; }
-  if (v.ok && tongUrl) { try { v.rows.set(KHOTONG.name, await fetchTong(tongUrl, secret, days, fetchFn)); } catch (e) { v.warn = 'Chưa đọc được dữ liệu từ Kho Tổng (' + (e.message || e) + ')'; } }
+  if (v.ok && tongUrl) { try { v.rows.set(KHOTONG.name, await tong); } catch (e) { v.warn = 'Chưa đọc được dữ liệu từ Kho Tổng (' + (e.message || e) + ')'; } }
   cache.set(key, { t: Date.now(), v }); return v;
 }
 
