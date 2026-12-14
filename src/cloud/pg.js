@@ -72,13 +72,15 @@ export function readCache(db) {
 }
 
 // Edge Cache API (Cloudflare Workers/Pages): cache JSON theo key với TTL giây; fallback trong môi trường test (Node).
-export async function edgeCacheJson(request, waitUntil, key, ttlSec, compute, { bypass = false, swrSec = 0, shouldCache = null } = {}) {
+export async function edgeCacheJson(request, waitUntil, key, ttlSec, compute, { bypass = false, swrSec = 0, swrMs = 0, shouldCache = null } = {}) {
   const cache = globalThis.caches?.default;
-  if (!cache || !request || bypass) return await compute();
+  if (!cache || !request) return await compute();
+  const swr = swrSec ? swrSec * 1000 : swrMs;
   const origin = new URL(request.url).origin;
   const cacheReq = new Request(`${origin}/__edge_cache/${encodeURIComponent(key)}`, { method: 'GET' });
-  const put = data => {
-    if (shouldCache && !shouldCache(data)) return;
+  const put = (data, defer = true) => {
+    if (data === undefined || data === null) return Promise.resolve();
+    if (shouldCache && !shouldCache(data)) return Promise.resolve();
     const body = JSON.stringify({ t: Date.now(), d: data });
     const res = new Response(body, {
       headers: {
@@ -87,20 +89,23 @@ export async function edgeCacheJson(request, waitUntil, key, ttlSec, compute, { 
       },
     });
     const p = cache.put(cacheReq, res).catch(() => {});
-    if (waitUntil) waitUntil(p);
+    if (defer && waitUntil) waitUntil(p);
+    return p;
   };
-  try {
-    const hit = await cache.match(cacheReq);
-    if (hit) {
-      const parsed = await hit.json();
-      if (swrSec > 0 && Date.now() - parsed.t > swrSec * 1000 && waitUntil) {
-        waitUntil(Promise.resolve().then(compute).then(put).catch(() => {}));
+  if (!bypass) {
+    try {
+      const hit = await cache.match(cacheReq);
+      if (hit) {
+        const parsed = await hit.json();
+        if (swr > 0 && typeof parsed.t === 'number' && Date.now() - parsed.t > swr && waitUntil) {
+          waitUntil(Promise.resolve().then(compute).then(fresh => put(fresh, false)).catch(() => {}));
+        }
+        return parsed.d;
       }
-      return parsed.d;
-    }
-  } catch {}
+    } catch {}
+  }
   const data = await compute();
-  put(data);
+  put(data, true);
   return data;
 }
 

@@ -24,10 +24,10 @@ export function periodRange(period, today) {
   return { from, to: today, days: Math.round((Date.parse(today) - Date.parse(from)) / 86400e3) + 1 };
 }
 
-const cache = new Map(); // shortcut: nhớ 30 giây trong RAM mỗi kỳ; chạy nhiều bản sao thì mỗi bản gọi riêng, vẫn đúng
+const cache = new Map(), tongCache = new Map(); // shortcut: nhớ 60 giây trong RAM mỗi kỳ; chạy nhiều bản sao thì mỗi bản gọi riêng, vẫn đúng
 // Kho Tổng: giá vốn xuất dùng = doanh thu − lợi nhuận gộp, hàng hủy và giá trị tồn đọc từ các chỉ số của GET /internal/summary bên Kho Tổng.
-async function fetchTong(base, secret, days, fetchFn) {
-  const res = await fetchFn(base.replace(/\/$/, '') + '/internal/summary?days=' + days, { headers: { 'X-Sync-Secret': secret }, signal: AbortSignal.timeout(6000) });
+async function fetchTong(base, secret, days, fetchFn, fresh = false) {
+  const res = await fetchFn(base.replace(/\/$/, '') + '/internal/summary?days=' + days + (fresh ? '&fresh=1' : ''), { headers: { 'X-Sync-Secret': secret }, signal: AbortSignal.timeout(6000) });
   const j = await res.json().catch(() => ({})); if (!res.ok) throw new Error(j.error || res.status);
   const k = l => (j.kpis || []).find(x => String(x.label).startsWith(l))?.value, rev = k('Doanh thu ('), profit = k('Lợi nhuận gộp'), stock = k('Giá trị tồn kho'), waste = k('Giá trị hủy');
   if ([rev, profit, stock, waste].some(x => typeof x !== 'number')) throw new Error('Kho Tổng trả dữ liệu không đúng định dạng');
@@ -35,6 +35,27 @@ async function fetchTong(base, secret, days, fetchFn) {
   if (typeof recv !== 'number' || typeof pay !== 'number' || !Array.isArray(ch?.labels)) throw new Error('Kho Tổng trả dữ liệu không đúng định dạng');
   const daily = new Map(ch.labels.map((d, i) => [d, (ch.series || []).reduce((t, x) => t + (Number(x.data?.[i]) || 0), 0)])); // doanh thu từng ngày (tại quầy + online); Kho Tổng không ghi tiền mặt hay chuyển khoản
   return { used: r0(rev - profit), waste: r0(waste), stock: r0(stock), daily, receivable: r0(recv), payable: r0(pay) };
+}
+const serTong = x => x ? { ...x, daily: [...x.daily.entries()] } : null;
+const deserTong = raw => raw ? { ...raw, daily: new Map(raw.daily || []) } : null;
+export async function fetchTongCached(tongUrl, secret, days, fetchFn = fetch, { request = null, waitUntil = null, fresh = false } = {}) {
+  if (!tongUrl) return null;
+  const key = tongUrl + '|' + days;
+  const hit = fetchFn === fetch && !fresh ? tongCache.get(key) : null;
+  if (hit && Date.now() - hit.t < 60e3) return hit.v;
+  let v;
+  if (fetchFn === fetch && request) {
+    const raw = await edgeCacheJson(request, waitUntil, 'tc:tong:' + key, 60, async () => {
+      try { return { ok: true, d: serTong(await fetchTong(tongUrl, secret, days, fetchFn, fresh)) }; }
+      catch (e) { return { ok: false, error: e.message || String(e) }; }
+    }, { bypass: fresh, shouldCache: x => !!x?.ok });
+    if (!raw?.ok) throw new Error(raw?.error || 'Lỗi đọc Kho Tổng');
+    v = deserTong(raw.d);
+  } else {
+    v = await fetchTong(tongUrl, secret, days, fetchFn, fresh);
+  }
+  if (fetchFn === fetch) tongCache.set(key, { t: Date.now(), v });
+  return v;
 }
 const serKho = v => ({
   ok: v.ok, error: v.error, warn: v.warn,
@@ -44,30 +65,38 @@ const deserKho = raw => ({
   ok: !!raw?.ok, ...(raw?.error ? { error: raw.error } : {}), ...(raw?.warn ? { warn: raw.warn } : {}),
   rows: new Map((raw?.rows || []).map(([k, val]) => [k, Array.isArray(val?.daily) ? { ...val, daily: new Map(val.daily) } : val])),
 });
-export async function fetchKho(base, secret, days, fetchFn = fetch, tongUrl = '', { request = null, waitUntil = null, fresh = false } = {}) {
-  const key = base + '|' + tongUrl + '|' + days;
+export async function fetchKho(base, secret, days, fetchFn = fetch, tongUrl = '', { request = null, waitUntil = null, fresh = false, branch = 0 } = {}) {
+  const b = Number(branch) || 0;
+  const key = base + '|' + tongUrl + '|' + days + '|' + b;
   const hit = fetchFn === fetch && !fresh ? cache.get(key) : null;
   if (hit && Date.now() - hit.t < 60e3) return hit.v;
   const compute = async () => {
-    const tong = tongUrl ? Promise.resolve().then(async () => await fetchTong(tongUrl, secret, days, fetchFn)) : null; tong?.catch(() => {}); // gọi Kho Tổng song song với Kiểm kho
+    const wantKk = b !== KHOTONG.id;
+    const wantTong = !!tongUrl && (b === 0 || b === KHOTONG.id);
+    const tong = wantTong ? Promise.resolve().then(async () => await fetchTongCached(tongUrl, secret, days, fetchFn, { request, waitUntil, fresh })) : null;
+    tong?.catch(() => {}); // gọi Kho Tổng song song với Kiểm kho
     let v;
-    try {
-      const res = await fetchFn(base.replace(/\/$/, '') + '/internal/summary?days=' + days + (fresh ? '&fresh=1' : ''), { headers: { 'X-Sync-Secret': secret }, signal: AbortSignal.timeout(6000) });
-      const j = await res.json().catch(() => ({})); if (!res.ok) throw new Error(j.error || res.status);
-      const t = (j.tables || []).find(x => x.title === 'Theo chi nhánh'); if (!t) throw new Error('KIỂM KHO CN trả dữ liệu không đúng định dạng');
-      v = { ok: true, rows: new Map(t.rows.map(r => [r[0], { waste: r0(cell(r[2])), used: r0(cell(r[3])), stock: r0(cell(r[4])) }])) };
-    } catch (e) { v = { ok: false, error: 'Chưa đọc được dữ liệu từ KIỂM KHO CN (' + (e.message || e) + ')', rows: new Map() }; }
-    if (v.ok && tongUrl) { try { v.rows.set(KHOTONG.name, await tong); } catch (e) { v.warn = 'Chưa đọc được dữ liệu từ Kho Tổng (' + (e.message || e) + ')'; } }
+    if (wantKk) {
+      try {
+        const res = await fetchFn(base.replace(/\/$/, '') + `/internal/summary?days=${days}&branch=${b}` + (fresh ? '&fresh=1' : ''), { headers: { 'X-Sync-Secret': secret }, signal: AbortSignal.timeout(6000) });
+        const j = await res.json().catch(() => ({})); if (!res.ok) throw new Error(j.error || res.status);
+        const t = (j.tables || []).find(x => x.title === 'Theo chi nhánh'); if (!t) throw new Error('KIỂM KHO CN trả dữ liệu không đúng định dạng');
+        v = { ok: true, rows: new Map(t.rows.map(r => [r[0], { waste: r0(cell(r[2])), used: r0(cell(r[3])), stock: r0(cell(r[4])) }])) };
+      } catch (e) { v = { ok: false, error: 'Chưa đọc được dữ liệu từ KIỂM KHO CN (' + (e.message || e) + ')', rows: new Map() }; }
+    } else {
+      v = { ok: true, rows: new Map() };
+    }
+    if (v.ok && wantTong) { try { v.rows.set(KHOTONG.name, await tong); } catch (e) { v.warn = 'Chưa đọc được dữ liệu từ Kho Tổng (' + (e.message || e) + ')'; } }
     return v;
   };
   let v;
-  if (fetchFn === fetch && request && !fresh) {
+  if (fetchFn === fetch && request) {
     const raw = await edgeCacheJson(request, waitUntil, 'tc:kho:' + key, 60, async () => serKho(await compute()), { bypass: fresh, shouldCache: x => x?.ok && !x?.warn });
     v = deserKho(raw);
   } else {
     v = await compute();
   }
-  if (v.ok && !v.warn) cache.set(key, { t: Date.now(), v });
+  if (fetchFn === fetch && v.ok && !v.warn) cache.set(key, { t: Date.now(), v });
   return v;
 }
 

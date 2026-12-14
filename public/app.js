@@ -39,14 +39,14 @@ function revChart(r) {
 // ================= TỔNG QUAN =================
 // Hiện ngay số lần trước, rồi vẽ lại bằng số mới. painting đổi khi người dùng chuyển trang để số cũ không đè trang khác.
 let painting = 0;
-async function withReport(el, paint) {
-  const url = '/api/report?period=' + per, key = 'swr:' + me.user.id + ':' + (localStorage.getItem('nv-branch') || '') + ':' + url, n = ++painting, old = localStorage.getItem(key);
-  if (old) { paint(JSON.parse(old)); el.insertAdjacentHTML('afterbegin', '<div class="notice">Đang cập nhật số liệu…</div>'); }
-  const r = await api(url); if (n !== painting) return;
+async function withReport(el, paint, signal) {
+  const url = '/api/report?period=' + per, key = 'swr:' + me.user.id + ':' + (localStorage.getItem('nv-branch') || '') + ':' + url, n = ++painting;
+  try { const old = localStorage.getItem(key); if (old) { paint(JSON.parse(old)); el.insertAdjacentHTML('afterbegin', '<div class="notice">Đang cập nhật số liệu…</div>'); } } catch {}
+  const r = await api(url, { signal }); if (n !== painting) return;
   try { localStorage.setItem(key, JSON.stringify(r)); } catch {}
   paint(r);
 }
-const tongQuan = el => withReport(el, r => paintTongQuan(el, r));
+const tongQuan = (el, signal) => withReport(el, r => paintTongQuan(el, r), signal);
 function paintTongQuan(el, r) {
   const t = r.total, tile = (icon, label, val, sub, cls = '') => `<div class="tile ${cls}"><div class="kh">${gi(icon)}<span>${label}</span></div><div class="big">${val}</div><div class="muted">${sub || '&nbsp;'}</div></div>`;
   const share = t.rev_cash + t.rev_transfer ? Math.round(t.rev_cash / (t.rev_cash + t.rev_transfer) * 100) : 0;
@@ -71,8 +71,8 @@ const viewOnlyTong = () => me.chain ? '<div class="notice">Tài khoản tổng c
 
 // ================= BA FORM NHẬP (dùng cho trang riêng và 3 nút nhập nhanh ở Tổng quan) =================
 // Mỗi hàm vẽ form vào host, gọi done() sau khi lưu.
-async function revenueForm(host, done) {
-  const list = await api(`/api/revenue?from=${addDays(today(), -29)}&to=${today()}`);
+async function revenueForm(host, done, preloaded = null) {
+  const list = preloaded ?? await api(`/api/revenue?from=${addDays(today(), -29)}&to=${today()}`);
   host.innerHTML = `<form id="f"><div class="form-grid">${pickSel()}${dateInput('d')}${mny('c', 'Tiền mặt (₫)')}${mny('t', 'Chuyển khoản (₫)')}<p><label for="n">Ghi chú</label><input id="n" maxlength="300" placeholder="Ví dụ: cuối tuần đông khách"></p><p><button class="primary" style="width:100%">Lưu doanh thu</button></p></div><p class="muted" id="tot" style="margin:10px 0 0"></p><p class="muted" id="kn" hidden style="margin:6px 0 0">Kho Tổng: doanh thu bán hàng tự lấy từ trang Kho Tổng (chuyển khoản). Ở đây chỉ nhập doanh thu dịch vụ khác và bắt buộc ghi chú.</p></form>`;
   const f = $('#f', host); bindMoney(f);
   const upd = () => { $('#tot', f).textContent = `Tổng doanh thu ngày: ${vnd(mv($('#c', f)) + mv($('#t', f)))}`; }, fill = () => { const x = list.find(r => r.date === $('#d', f).value && (!$('#b', f) || String(r.branch_id) === $('#b', f).value)); setMny($('#c', f), x?.cash); setMny($('#t', f), x?.transfer); $('#n', f).value = x?.note || ''; upd(); };
@@ -100,15 +100,15 @@ const quick = (kind, done) => { const t = { rev: ['Nhập doanh thu', revenueFor
   t[1]($('#h', d), () => { d.close(); done(); }); };
 
 // ================= DOANH THU =================
-async function doanhThu(el) {
-  const list = await api(`/api/revenue?from=${addDays(today(), -29)}&to=${today()}`), sum = f => list.reduce((s, x) => s + x[f], 0);
+async function doanhThu(el, signal) {
+  const list = await api(`/api/revenue?from=${addDays(today(), -29)}&to=${today()}`, { signal }), sum = f => list.reduce((s, x) => s + x[f], 0);
   el.innerHTML = `<div class="page-head"><div><h1>Doanh thu</h1><div class="upd">Mỗi ngày nhập một lần, tách tiền mặt và chuyển khoản. Nhập lại cùng ngày sẽ ghi đè. Riêng Kho Tổng: doanh thu bán hàng tự lấy từ trang Kho Tổng (chuyển khoản); ở đây chỉ nhập doanh thu dịch vụ khác kèm ghi chú.</div></div></div>${viewOnly()}
     ${canWrite() ? '<div class="card" id="fh"></div>' : ''}
     <div class="card"><h2>${gi('cash')} 30 ngày gần nhất</h2>${list.length ? `<div class="table-wrap"><table><thead><tr><th>Ngày</th>${multi() ? '<th>Chi nhánh</th>' : ''}<th class="num">Tiền mặt</th><th class="num">Chuyển khoản</th><th class="num">Tổng</th><th>Ghi chú</th><th>Người nhập</th>${canWrite() ? '<th></th>' : ''}</tr></thead>
       <tbody>${list.map(x => `<tr><td>${dow(x.date)} ${dmyFull(x.date)}</td>${multi() ? `<td>${esc(x.branch)}</td>` : ''}<td class="num">${vnd(x.cash)}</td><td class="num">${vnd(x.transfer)}</td><td class="num"><b>${vnd(x.total)}</b></td><td>${esc(x.note)}</td><td>${esc(x.by_name || '')}</td>${canWrite() ? `<td><button class="icon-btn" data-x="${x.id}" aria-label="Xóa">${ic('trash')}</button></td>` : ''}</tr>`).join('')}
       <tr class="sum"><td>Cộng</td>${multi() ? '<td></td>' : ''}<td class="num">${vnd(sum('cash'))}</td><td class="num">${vnd(sum('transfer'))}</td><td class="num">${vnd(sum('total'))}</td><td colspan="${canWrite() ? 3 : 2}"></td></tr></tbody></table></div>` : '<p class="empty">Chưa có doanh thu nào.</p>'}</div>`;
   if (canWrite()) {
-    revenueForm($('#fh', el), () => doanhThu(el));
+    revenueForm($('#fh', el), () => doanhThu(el), list);
     $$('[data-x]', el).forEach(b => b.onclick = safe(async () => { if (await confirmBox('Xóa doanh thu của ngày này?')) { await post(`/api/revenue/${b.dataset.x}/delete`); doanhThu(el); } }));
   }
 }
@@ -121,9 +121,9 @@ function napForm(host, done) { // nạp tiền chi tiêu: trừ ngân hàng củ
   const f = $('#f', host); bindMoney(f);
   f.onsubmit = safe(async e => { e.preventDefault(); await post('/api/fund/nap', { branch_id: $('#b', f)?.value, date: $('#d', f).value, amount: mv($('#a', f)), note: $('#n', f).value }); toast('Đã nạp tiền chi tiêu'); done(); });
 }
-async function chiTieu(el) {
+async function chiTieu(el, signal) {
   if (!fl.from) { fl.from = addDays(today(), -29); fl.to = today(); }
-  const d = await api(`/api/fund?from=${fl.from}&to=${fl.to}${fl.user ? '&user=' + fl.user : ''}`);
+  const d = await api(`/api/fund?from=${fl.from}&to=${fl.to}${fl.user ? '&user=' + fl.user : ''}`, { signal });
   el.innerHTML = `<div class="page-head"><div><h1>Chi tiêu</h1><div class="upd">Mỗi chi nhánh một tài khoản chi tiêu riêng: quán nạp tiền vào, leader và quản lý chi nhánh đó chi ra để mua hàng.</div></div>
       <div class="row" style="flex:0 0 auto">${canWrite() ? `<button class="primary" id="bs">${ic('cart')} Nhập chi tiêu</button>` : ''}${me.leader ? '' : `<button class="primary" id="bn">${ic('plus')} Nạp tiền chi tiêu</button>`}</div></div>${viewOnly()}
     <div class="kpis"><div class="tile ${d.balance < 5e6 ? 'warn' : 'accent'}"><div class="kh">${gi('wallet')}<span>Số dư hiện tại</span></div><div class="big">${vnd(d.balance)}</div><div class="muted">${d.by_branch.map(b => `${esc(b.name)}: ${vnd(b.balance)}`).join('<br>')}</div></div>
@@ -143,8 +143,8 @@ async function chiTieu(el) {
 }
 
 // ================= CHI PHÍ (trừ thẳng vào tổng tiền quán) =================
-async function chiPhi(el) {
-  const list = await api(`/api/expenses?type=chiphi&from=${addDays(today(), -29)}&to=${today()}`), isMua = c => me.mua.includes(c), tot = f => list.filter(x => f(x.cat)).reduce((s, x) => s + x.amount, 0), canEdit = canWrite() || me.chain;
+async function chiPhi(el, signal) {
+  const list = await api(`/api/expenses?type=chiphi&from=${addDays(today(), -29)}&to=${today()}`, { signal }), isMua = c => me.mua.includes(c), tot = f => list.filter(x => f(x.cat)).reduce((s, x) => s + x.amount, 0), canEdit = canWrite() || me.chain;
   el.innerHTML = `<div class="page-head"><div><h1>Chi phí</h1><div class="upd">Chỉ quản lý chi nhánh và quản lý chuỗi nhập, sửa. Tiền trừ thẳng vào tổng tiền quán.</div></div></div>
     <div class="kpis"><div class="tile"><div class="kh">${gi('cart')}<span>Chi phí mua hàng (biến đổi)</span></div><div class="big">${vnd(tot(isMua))}</div><div class="muted">30 ngày gần nhất</div></div>
       <div class="tile"><div class="kh">${gi('home')}<span>Chi phí vận hành</span></div><div class="big">${vnd(tot(c => !isMua(c)))}</div><div class="muted">mặt bằng, điện nước, lương…</div></div></div>
@@ -173,7 +173,7 @@ function matrix(t, r) {
 const cellHtml = (x, kind) => kind === 'pct' ? pc(x) : v(x);
 const table = (m, extra = '') => `<div class="table-wrap"><table><thead><tr><th></th>${m.cols.map(c => `<th class="num">${esc(c.name)}</th>`).join('')}</tr></thead><tbody>${m.rows.map(r => `<tr class="${r.kind === 'sum' ? 'sum' : r.kind === 'sub' ? 'sub' : ''}"><td>${esc(r.label)}</td>${r.vals.map(x => `<td class="num">${cellHtml(x, r.kind)}</td>`).join('')}</tr>`).join('')}${extra}</tbody></table></div>`;
 
-const baoCao = el => withReport(el, r => paintBaoCao(el, r));
+const baoCao = (el, signal) => withReport(el, r => paintBaoCao(el, r), signal);
 function paintBaoCao(el, r) {
   const m = matrix(tab, r), t = r.total, a = r.assets;
   const body = tab === 'kqkd' ? `<div class="card"><h2>${gi('table')} Báo cáo kết quả kinh doanh</h2><p class="muted" style="margin-top:-4px">Doanh thu − giá vốn = lãi gộp; lãi gộp − chi phí vận hành = lãi ròng. Giá vốn tự lấy từ kiểm kho (xuất dùng + hàng hủy đã duyệt).</p>${table(m)}
@@ -193,7 +193,7 @@ function paintBaoCao(el, r) {
     ${r.adjustments.length ? `<div class="card"><h2>${gi('alert')} Điều chỉnh số dư đầu kỳ</h2>${logHtml(r.adjustments)}</div>` : ''}
     <div class="tabs">${Object.entries(TABS).map(([k, l]) => `<button data-t="${k}" class="${k === tab ? 'on' : ''}">${l}</button>`).join('')}</div>${body}`;
   bindPer(el, () => baoCao(el));
-  $$('[data-t]', el).forEach(b => b.onclick = () => { tab = b.dataset.t; baoCao(el); });
+  $$('[data-t]', el).forEach(b => b.onclick = () => { tab = b.dataset.t; paintBaoCao(el, r); });
   $('#xl', el).onclick = () => xlsx(`bao-cao-${tab}-${r.from}_${r.to}.xlsx`, [sheet(TABS[tab].slice(0, 30), [['Chỉ tiêu', 'text'], ...m.cols.map(c => [c.name, 'money'])], m.rows.map(x => [x.label, ...x.vals.map(n => n ?? '')]))]);
 }
 
@@ -208,8 +208,8 @@ function openForm(row, done) {
   const f = $('#f', d); bindMoney(f); setMny($('#c', f), row.cash); setMny($('#b', f), row.bank); setMny($('#q', f), row.fund);
   f.onsubmit = safe(async e => { e.preventDefault(); await post('/api/opening', { branch_id: row.id, start_date: $('#s', f).value, cash: mv($('#c', f)), bank: mv($('#b', f)), fund: mv($('#q', f)), reason: $('#r', f).value }); d.close(); toast('Đã lưu số dư đầu kỳ'); done(); });
 }
-async function soDuDauKy(el) {
-  const d = await api('/api/opening'), all = d.rows;
+async function soDuDauKy(el, signal) {
+  const d = await api('/api/opening', { signal }), all = d.rows;
   el.innerHTML = `<div class="page-head"><div><h1>Số dư đầu kỳ</h1><div class="upd">Số tiền có sẵn khi bắt đầu ghi sổ; từ ngày bắt đầu, giao dịch được cộng trừ tiếp vào đây. ${d.can_edit ? 'Chỉ quản lý chuỗi được nhập và sửa.' : 'Chỉ quản lý chuỗi được sửa.'}</div></div></div>
     <div class="card"><div class="table-wrap"><table><thead><tr><th>Mục</th><th>Bắt đầu ghi sổ</th><th class="num">Tiền mặt</th><th class="num">Ngân hàng</th><th class="num">Quỹ chi tiêu</th><th></th></tr></thead><tbody>${all.map(x => `<tr><td>${esc(x.name)}</td><td>${x.start_date ? dmyFull(x.start_date) : '<span class="badge warn">Chưa nhập</span>'}</td><td class="num">${vnd(x.cash)}</td><td class="num">${vnd(x.bank)}</td><td class="num">${vnd(x.fund)}</td>
       <td>${d.can_edit ? `<button data-e="${x.id}">${x.start_date ? 'Sửa' : 'Nhập'}</button>` : ''}</td></tr>`).join('')}</tbody></table></div></div>
@@ -218,8 +218,8 @@ async function soDuDauKy(el) {
 }
 
 // ================= PHÂN QUYỀN KẾ TOÁN (chỉ TỔNG) =================
-async function phanQuyen(el) {
-  const d = await api('/api/grants');
+async function phanQuyen(el, signal) {
+  const d = await api('/api/grants', { signal });
   el.innerHTML = `<div class="page-head"><div><h1>Phân quyền Kế Toán</h1><div class="upd">Tổng chọn mỗi Kế Toán được xem và nhập tài chính của chi nhánh nào (gồm Kho Tổng). Tài khoản Kế Toán tạo ở KẺNG BBQ TỔNG, trang TÀI CHÍNH, vai trò Kế Toán. Kế Toán không sửa được số dư đầu kỳ.</div></div></div>
     ${d.accountants.length ? d.accountants.map(a => `<div class="card"><h2>${gi('contact')} ${esc(a.name)} <span class="muted">${esc(a.username)}${a.active ? '' : ' · đã khóa'}</span></h2><div class="row" style="flex-wrap:wrap;gap:6px 18px">${d.branches.map(b => `<label style="display:flex;gap:6px;align-items:center"><input type="checkbox" value="${b.id}" ${a.branch_ids.includes(b.id) ? 'checked' : ''}> ${esc(b.name)}</label>`).join('')}</div>
       <p style="margin-bottom:0"><button class="primary" data-s="${a.id}">Lưu phân quyền</button></p></div>`).join('') : '<div class="card empty">Chưa có tài khoản Kế Toán nào.</div>'}`;
@@ -230,16 +230,22 @@ async function phanQuyen(el) {
 const ITEMS = [{ id: 'tong-quan', label: 'Tổng quan', icon: 'chart', fn: tongQuan, mgr: true }, { id: 'doanh-thu', label: 'Doanh thu', icon: 'cash', fn: doanhThu, mgr: true }, { id: 'chi-phi', label: 'Chi phí', icon: 'receipt', fn: chiPhi, mgr: true },
   { id: 'chi-tieu', label: 'Chi tiêu', icon: 'cart', fn: chiTieu }, { id: 'bao-cao', label: 'Báo cáo', icon: 'table', fn: baoCao, mgr: true }, { id: 'so-du', label: 'Số dư đầu kỳ', icon: 'wallet', fn: soDuDauKy, mgr: true }, { id: 'phan-quyen', label: 'Phân quyền', icon: 'key', fn: phanQuyen, chainOnly: true }];
 
+const clearCache = () => {
+  try { sessionStorage.removeItem('me:v1'); } catch {}
+  try { Object.keys(localStorage).filter(k => k.startsWith('swr:')).forEach(k => localStorage.removeItem(k)); } catch {}
+};
+const authSig = d => d ? JSON.stringify({ u: d.user, c: d.chain, a: d.acc, l: d.leader, d: d.demo, b: d.branches }) : '';
+
 async function boot() {
   let cached = null;
   try { cached = JSON.parse(sessionStorage.getItem('me:v1') || 'null'); } catch {}
-  let booted = false, routeFn = null;
+  let booted = false, routeFn = null, routeAc = null;
   const mount = data => {
     Object.assign(me, { kho_id: data.kho_id, user: data.user, chain: data.chain, acc: data.acc, leader: data.leader, demo: data.demo, cats: data.cats, chitieu: data.chitieu, nap: data.nap, mua: data.mua, op: data.op, methods: data.methods, branches: data.branches });
     const items = ITEMS.filter(i => (!i.mgr || !me.leader) && (!i.chainOnly || me.chain)), ids = new Set(items.map(i => i.id)), home = items[0].id, tabs = items.slice(0, 4), noMore = items.length <= 4, roleLabel = me.chain ? 'TỔNG' : me.leader ? 'Leader' : me.acc ? 'Kế toán' : 'Quản lý';
     const link = i => `<a href="#/${i.id}" data-id="${i.id}"><span class="ic">${gi(i.icon)}</span><span class="lbl">${esc(i.short || i.label)}</span></a>`;
     const brand = `<a class="brand" href="#/"><img src="/logo.png" alt="Logo Kẻng BBQ"><span><b>Tài Chính CN</b><small>Kẻng BBQ · ${roleLabel}</small></span></a>`;
-    const meHtml = `<span class="av" aria-hidden="true">${esc(initials(me.user.name.replace(/\(.*\)/, '').trim()))}</span><div><b>${esc(me.user.name)}</b>${roleLabel}</div>`;
+    const meHtml = `<span class="av" aria-hidden="true">${esc(initials(me.user.name.replace(/\(.*\)/, '').trim()))}</span><div><b>${esc(me.user.name)}</b><small style="display:block;opacity:.8">${roleLabel}</small></div>`;
     document.body.className = 'has-side';
     document.body.innerHTML = `<aside class="side">${brand}${items.length > 1 ? `<nav aria-label="Menu chính">${items.map(link).join('')}</nav>` : ''}<div class="me">${meHtml}<div class="btns"><button class="sm" data-pw>Đổi mật khẩu</button><button class="sm" data-logout>Đăng xuất</button></div></div></aside>
       <header class="topbar">${brand}<button class="icon-btn" style="margin-left:auto" data-logout aria-label="Đăng xuất">${ic('x')}</button></header><div id="branchBar" class="branch-bar"></div><main id="view" aria-live="polite"></main>
@@ -255,18 +261,21 @@ async function boot() {
       const t = e.target.closest('[data-pw],[data-logout],[data-more],[data-close]'); if (!t) return;
       if (t.hasAttribute('data-more')) return sh.showModal();
       if (t.hasAttribute('data-close') && t.closest('.sheet')) return sh.close();
-      if (t.hasAttribute('data-logout')) { sessionStorage.removeItem('me:v1'); await post('/api/auth/logout'); location.hash = ''; location.reload(); return; }
+      if (t.hasAttribute('data-logout')) { clearCache(); await post('/api/auth/logout'); location.hash = ''; location.reload(); return; }
       if (t.hasAttribute('data-pw')) { sh?.open && sh.close(); changePassword(); }
     });
     sh?.addEventListener('click', e => { if (e.target.closest('a')) sh.close(); });
     routeFn = async () => {
-      painting++;
       let id = location.hash.replace(/^#\/?/, '').split('?')[0];
       if (!ids.has(id)) { if (id) return (location.hash = '#/' + home); id = home; }
+      const seq = ++painting;
+      routeAc?.abort();
+      routeAc = new AbortController();
       $$('[data-id]').forEach(a => a.classList.toggle('on', a.dataset.id === id));
       const view = $('#view'); view.innerHTML = me.branches.length ? '<p class="muted">Đang tải…</p>' : me.acc ? accNone : noBranch;
-      try { if (me.branches.length) await items.find(i => i.id === id).fn(view); } catch (e) { view.innerHTML = `<div class="card empty">${esc(e.message)}</div>`; }
-      scrollTo(0, 0);
+      try { if (me.branches.length) await items.find(i => i.id === id).fn(view, routeAc.signal); }
+      catch (e) { if (seq !== painting || e?.name === 'AbortError') return; view.innerHTML = `<div class="card empty">${esc(e.message)}</div>`; }
+      if (seq === painting) scrollTo(0, 0);
     };
     if (!booted) { booted = true; addEventListener('hashchange', () => routeFn()); }
     routeFn();
@@ -274,12 +283,15 @@ async function boot() {
   if (cached?.user) mount(cached);
   try {
     const fresh = await api('/api/auth/me');
-    const changed = !cached || JSON.stringify(cached) !== JSON.stringify(fresh);
+    const changed = !cached || authSig(cached) !== authSig(fresh);
     try { sessionStorage.setItem('me:v1', JSON.stringify(fresh)); } catch {}
     if (!booted || changed) mount(fresh);
-  } catch {
-    sessionStorage.removeItem('me:v1');
-    return renderAuth((await api('/api/auth/hint').catch(() => ({}))).hint);
+  } catch (e) {
+    if (e?.status === 401 || !booted) {
+      clearCache();
+      return renderAuth((await api('/api/auth/hint').catch(() => ({}))).hint);
+    }
+    toast(e?.message || 'Mất kết nối tạm thời', true);
   }
 }
 
@@ -288,8 +300,7 @@ function changePassword() {
   $('#f', d).onsubmit = safe(async e => { e.preventDefault(); await post('/api/auth/password', { old_password: $('#a', d).value, new_password: $('#b', d).value }); d.close(); toast('Đã đổi mật khẩu'); });
 }
 function renderAuth(hint) {
-  sessionStorage.removeItem('me:v1');
-  Object.keys(localStorage).filter(k => k.startsWith('swr:')).forEach(k => localStorage.removeItem(k));
+  clearCache();
   document.body.className = 'auth';
   document.body.innerHTML = `<section class="auth-hero"><img src="/logo.png" alt="Logo Kẻng BBQ"><div class="name">Tài Chính CN</div><div class="sub">Kẻng BBQ · thu chi và báo cáo tài chính từng chi nhánh</div>
     <ul><li>${gi('cash')} Theo dõi tiền mặt và chuyển khoản</li><li>${gi('wallet')} Tài khoản chi tiêu riêng từng chi nhánh</li><li>${gi('table')} Lãi gộp, lãi ròng, trị giá tồn kho tự động</li></ul></section>

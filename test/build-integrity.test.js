@@ -14,9 +14,19 @@ test('P0-2/P1-1: build.mjs dựng dist sạch, không thiếu asset và _headers
   assert.deepEqual(rootFiles.filter(f => /\.(js|css)$/.test(f)), [], 'không để sót .js/.css chưa hash ở root dist');
 
   const htmls = rootFiles.filter(f => f.endsWith('.html')).map(f => join(dist, f));
-  const assets = readdirSync(join(dist, 'assets')).map(f => join(dist, 'assets', f));
+  const assetNames = readdirSync(join(dist, 'assets'));
+  const assets = assetNames.map(f => join(dist, 'assets', f));
   assert.ok(htmls.length >= 1);
   assert.ok(assets.length >= 2);
+  assert.equal(assetNames.some(f => /theme-camdat/i.test(f)), false, 'không được đóng gói file thừa theme-camdat.css');
+
+  for (const file of htmls) {
+    const text = readFileSync(file, 'utf8');
+    const cssLinks = [...text.matchAll(/<link\s+rel="stylesheet"\s+href="(\/assets\/[^"]+\.css)">/g)];
+    assert.equal(cssLinks.length, 1, `mỗi HTML phải gộp còn đúng 1 CSS bundle (${file})`);
+    assert.match(text, /plus-jakarta-sans-vietnamese-wght-normal\.woff2/);
+    assert.match(text, /plus-jakarta-sans-latin-wght-normal\.woff2/);
+  }
 
   for (const file of [...htmls, ...assets]) {
     const text = readFileSync(file, 'utf8');
