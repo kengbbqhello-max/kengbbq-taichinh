@@ -14,49 +14,54 @@ const rootFiles = readdirSync('dist', { withFileTypes: true }).filter(d => d.isF
 const assetFiles = rootFiles.filter(f => /\.(js|css)$/.test(f));
 
 const contents = new Map(assetFiles.map(f => [f, readFileSync(join('dist', f), 'utf8')]));
-const urlMap = new Map();
-for (const f of assetFiles) {
-  const ext = extname(f), base = basename(f, ext);
-  urlMap.set('/' + f, `/assets/${base}.${hash8(contents.get(f))}${ext}`);
-}
-// Hai lượt: viết lại import nội bộ giữa các file .js/.css rồi tính lại hash cuối cùng.
-const rewriteRefs = text => {
+const applyMap = (text, map) => {
   let out = text;
-  for (const [oldUrl, newUrl] of urlMap) {
+  for (const [oldUrl, newUrl] of map) {
     out = out.replace(new RegExp(`(['"\\(])${escRe(oldUrl)}(['"\\)])`, 'g'), `$1${newUrl}$2`);
   }
   return out;
 };
-const finalMap = new Map();
-const finalContents = new Map();
-for (const f of assetFiles) {
-  const rewritten = rewriteRefs(contents.get(f));
-  const ext = extname(f), base = basename(f, ext);
-  const newUrl = `/assets/${base}.${hash8(rewritten)}${ext}`;
-  finalMap.set('/' + f, newUrl);
-  finalContents.set(f, rewritten);
-}
-const rewriteFinal = text => {
-  let out = text;
-  for (const [oldUrl, newUrl] of finalMap) {
-    out = out.replace(new RegExp(`(['"\\(])${escRe(oldUrl)}(['"\\)])`, 'g'), `$1${newUrl}$2`);
+// Lặp cố định điểm để chuỗi import nhiều tầng (app.js -> core.js -> icons.js) luôn khớp hash cuối cùng.
+let finalMap = new Map(assetFiles.map(f => ['/' + f, '/' + f]));
+let finalContents = new Map(contents);
+for (let pass = 0; pass < 6; pass++) {
+  const nextContents = new Map();
+  const nextMap = new Map();
+  for (const f of assetFiles) {
+    const out = applyMap(contents.get(f), finalMap);
+    const ext = extname(f), base = basename(f, ext);
+    nextContents.set(f, out);
+    nextMap.set('/' + f, `/assets/${base}.${hash8(out)}${ext}`);
   }
-  return out;
-};
+  const same = [...nextMap].every(([k, v]) => finalMap.get(k) === v);
+  finalMap = nextMap;
+  finalContents = nextContents;
+  if (same) break;
+}
+const writtenAssets = new Set();
 for (const f of assetFiles) {
-  const finalBody = rewriteFinal(finalContents.get(f));
   const newUrl = finalMap.get('/' + f);
-  writeFileSync(join('dist', newUrl.slice(1)), finalBody);
+  writeFileSync(join('dist', newUrl.slice(1)), finalContents.get(f));
+  writtenAssets.add(newUrl);
   unlinkSync(join('dist', f));
+}
+for (const f of assetFiles) {
+  const body = finalContents.get(f);
+  for (const m of body.matchAll(/\/assets\/[A-Za-z0-9_.-]+\.(?:js|css)/g)) {
+    if (!writtenAssets.has(m[0])) throw new Error(`Thiếu file đích ${m[0]} được import từ ${f}`);
+  }
 }
 for (const f of rootFiles.filter(f => f.endsWith('.html'))) {
   const htmlPath = join('dist', f);
-  const updated = rewriteFinal(readFileSync(htmlPath, 'utf8'));
+  const updated = applyMap(readFileSync(htmlPath, 'utf8'), finalMap);
   writeFileSync(htmlPath, updated);
   for (const oldUrl of finalMap.keys()) {
     if (new RegExp(`["']${escRe(oldUrl)}["']`).test(updated)) {
       throw new Error(`Chưa đổi hết đường dẫn ${oldUrl} trong ${f}`);
     }
+  }
+  for (const m of updated.matchAll(/\/assets\/[A-Za-z0-9_.-]+\.(?:js|css)/g)) {
+    if (!writtenAssets.has(m[0])) throw new Error(`Thiếu file đích ${m[0]} trong ${f}`);
   }
 }
 
