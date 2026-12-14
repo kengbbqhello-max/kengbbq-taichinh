@@ -1,6 +1,6 @@
 // Dựng dist cho Cloudflare Pages (project kengbbq-taichinh): node build.mjs.
 // Đóng gói asset .js/.css có content-hash (/assets/<name>.<hash>.<ext>) để trình duyệt cache immutable 1 năm.
-import { cpSync, mkdirSync, readdirSync, readFileSync, rmSync, writeFileSync, unlinkSync } from 'node:fs';
+import { cpSync, existsSync, mkdirSync, readdirSync, readFileSync, rmSync, writeFileSync, unlinkSync } from 'node:fs';
 import { createHash } from 'node:crypto';
 import { extname, basename, join } from 'node:path';
 
@@ -24,7 +24,8 @@ const applyMap = (text, map) => {
 // Lặp cố định điểm để chuỗi import nhiều tầng (app.js -> core.js -> icons.js) luôn khớp hash cuối cùng.
 let finalMap = new Map(assetFiles.map(f => ['/' + f, '/' + f]));
 let finalContents = new Map(contents);
-for (let pass = 0; pass < 6; pass++) {
+let converged = false;
+for (let pass = 0; pass < 8; pass++) {
   const nextContents = new Map();
   const nextMap = new Map();
   for (const f of assetFiles) {
@@ -36,8 +37,10 @@ for (let pass = 0; pass < 6; pass++) {
   const same = [...nextMap].every(([k, v]) => finalMap.get(k) === v);
   finalMap = nextMap;
   finalContents = nextContents;
-  if (same) break;
+  if (same) { converged = true; break; }
 }
+if (!converged) throw new Error('Không hội tụ hash asset sau 8 lượt (có import vòng tròn?)');
+
 const writtenAssets = new Set();
 for (const f of assetFiles) {
   const newUrl = finalMap.get('/' + f);
@@ -45,24 +48,31 @@ for (const f of assetFiles) {
   writtenAssets.add(newUrl);
   unlinkSync(join('dist', f));
 }
-for (const f of assetFiles) {
-  const body = finalContents.get(f);
-  for (const m of body.matchAll(/\/assets\/[A-Za-z0-9_.-]+\.(?:js|css)/g)) {
-    if (!writtenAssets.has(m[0])) throw new Error(`Thiếu file đích ${m[0]} được import từ ${f}`);
+
+const verifyText = (label, text) => {
+  for (const oldUrl of finalMap.keys()) {
+    if (new RegExp(`(['"\\(])${escRe(oldUrl)}(['"\\)])`).test(text)) {
+      throw new Error(`Chưa đổi hết đường dẫn ${oldUrl} trong ${label}`);
+    }
   }
-}
+  for (const m of text.matchAll(/\/assets\/[A-Za-z0-9_.-]+/g)) {
+    if (!writtenAssets.has(m[0]) || !existsSync(join('dist', m[0].slice(1)))) {
+      throw new Error(`Thiếu file đích ${m[0]} trong ${label}`);
+    }
+  }
+  for (const m of text.matchAll(/\/(?:vendor|fonts|img)\/[A-Za-z0-9_./-]+\.(?:js|css|wasm|woff2?|png|webp|svg|jpg|jpeg|ico)/g)) {
+    if (!existsSync(join('dist', m[0].slice(1)))) {
+      throw new Error(`Thiếu tài nguyên tĩnh ${m[0]} trong ${label}`);
+    }
+  }
+};
+
+for (const f of assetFiles) verifyText(finalMap.get('/' + f), finalContents.get(f));
 for (const f of rootFiles.filter(f => f.endsWith('.html'))) {
   const htmlPath = join('dist', f);
   const updated = applyMap(readFileSync(htmlPath, 'utf8'), finalMap);
   writeFileSync(htmlPath, updated);
-  for (const oldUrl of finalMap.keys()) {
-    if (new RegExp(`["']${escRe(oldUrl)}["']`).test(updated)) {
-      throw new Error(`Chưa đổi hết đường dẫn ${oldUrl} trong ${f}`);
-    }
-  }
-  for (const m of updated.matchAll(/\/assets\/[A-Za-z0-9_.-]+\.(?:js|css)/g)) {
-    if (!writtenAssets.has(m[0])) throw new Error(`Thiếu file đích ${m[0]} trong ${f}`);
-  }
+  verifyText(f, updated);
 }
 
 writeFileSync('dist/_routes.json', JSON.stringify({ version: 1, include: ['/api/*', '/internal/*', '/sso'], exclude: [] }, null, 1));

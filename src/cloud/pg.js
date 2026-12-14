@@ -28,14 +28,15 @@ function wrap(exec, transaction, stats = null) {
 }
 
 // Kết nối qua Hyperdrive (Direct IPv6 tới Supabase, ssl: false vì Hyperdrive lo TLS).
-export function connectPostgres(url, { ssl = !/localhost|127.0.0.1/.test(url), max = 3 } = {}) {
-  const pool = new Pool({
+export function connectPostgres(url, { ssl = !/localhost|127.0.0.1/.test(url), max = 3, pool: customPool } = {}) {
+  const pool = customPool || new Pool({
     connectionString: url,
     ssl: ssl ? { rejectUnauthorized: false } : false,
     max,
     idleTimeoutMillis: 5000,
     connectionTimeoutMillis: 10000,
   });
+  pool.on?.('error', () => {});
   const stats = { q: 0, ms: 0 };
   const exec = client => async (text, params) => {
     const r = await client.query(text, params);

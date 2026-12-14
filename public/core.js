@@ -46,16 +46,27 @@ export function toast(msg, isError = false) {
 }
 export const safe = fn => {
   let busy = false;
-  return async (...a) => {
-    const ev = a[0], isEvent = ev && typeof ev === 'object' && ('currentTarget' in ev || 'target' in ev);
+  return async function (...a) {
+    const ev = a[0];
+    const isEvent = ev && typeof ev === 'object' && ('currentTarget' in ev || 'target' in ev);
     if (isEvent && ev.type === 'submit' && typeof ev.preventDefault === 'function') ev.preventDefault();
     if (busy) return;
+    let btn = null;
+    if (isEvent) {
+      if (ev.type === 'submit') {
+        btn = ev.submitter || (ev.target?.tagName === 'FORM'
+          ? ev.target.querySelector('button[type="submit"], button:not([type]), button.primary')
+          : null);
+      } else if (ev.type === 'click' && ev.currentTarget?.tagName === 'BUTTON') {
+        btn = ev.currentTarget;
+      }
+    }
     busy = true;
-    const btn = isEvent ? (ev.submitter || ev.currentTarget?.querySelector?.('button[type="submit"],button.primary') || (ev.currentTarget?.tagName === 'BUTTON' ? ev.currentTarget : null)) : null;
-    if (btn) btn.disabled = true;
-    try { return await fn(...a); }
-    catch (e) { toast(e.message, true); }
-    finally { busy = false; if (btn) btn.disabled = false; }
+    const prevDis = btn ? btn.disabled : false;
+    if (btn && !prevDis) btn.disabled = true;
+    try { return await fn.apply(this, a); }
+    catch (e) { if (e?.name !== 'AbortError') toast(e.message, true); }
+    finally { busy = false; if (btn && !prevDis) btn.disabled = false; }
   };
 };
 
