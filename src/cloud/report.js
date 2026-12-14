@@ -1,4 +1,5 @@
 // TỰ SINH từ report.js (SQLite → Postgres, async).
+import { edgeCacheJson } from './pg.js';
 // Tính báo cáo tài chính (kết quả kinh doanh, dòng tiền, tài sản) và số liệu cho Dashboard Tổng. Chỉ đọc.
 // Giá vốn và trị giá tồn kho lấy tự động từ KIỂM KHO CN (GET /internal/summary), không nhập tay.
 export const KHO = 'Mua hàng nhập kho'; // hàng mua về kho: không phải chi phí, giá vốn tính theo xuất dùng khi kiểm kho
@@ -35,25 +36,60 @@ async function fetchTong(base, secret, days, fetchFn) {
   const daily = new Map(ch.labels.map((d, i) => [d, (ch.series || []).reduce((t, x) => t + (Number(x.data?.[i]) || 0), 0)])); // doanh thu từng ngày (tại quầy + online); Kho Tổng không ghi tiền mặt hay chuyển khoản
   return { used: r0(rev - profit), waste: r0(waste), stock: r0(stock), daily, receivable: r0(recv), payable: r0(pay) };
 }
-export async function fetchKho(base, secret, days, fetchFn = fetch, tongUrl = '') {
-  const key = base + '|' + tongUrl + '|' + days, hit = fetchFn === fetch ? cache.get(key) : null; if (hit && Date.now() - hit.t < 60e3) return hit.v;
-  const tong = tongUrl ? Promise.resolve().then(async () => await fetchTong(tongUrl, secret, days, fetchFn)) : null; tong?.catch(() => {}); // gọi Kho Tổng song song với Kiểm kho
+const serKho = v => ({
+  ok: v.ok, error: v.error, warn: v.warn,
+  rows: [...v.rows.entries()].map(([k, val]) => [k, val?.daily instanceof Map ? { ...val, daily: [...val.daily.entries()] } : val]),
+});
+const deserKho = raw => ({
+  ok: !!raw?.ok, ...(raw?.error ? { error: raw.error } : {}), ...(raw?.warn ? { warn: raw.warn } : {}),
+  rows: new Map((raw?.rows || []).map(([k, val]) => [k, Array.isArray(val?.daily) ? { ...val, daily: new Map(val.daily) } : val])),
+});
+export async function fetchKho(base, secret, days, fetchFn = fetch, tongUrl = '', { request = null, waitUntil = null, fresh = false } = {}) {
+  const key = base + '|' + tongUrl + '|' + days;
+  const hit = fetchFn === fetch && !fresh ? cache.get(key) : null;
+  if (hit && Date.now() - hit.t < 60e3) return hit.v;
+  const compute = async () => {
+    const tong = tongUrl ? Promise.resolve().then(async () => await fetchTong(tongUrl, secret, days, fetchFn)) : null; tong?.catch(() => {}); // gọi Kho Tổng song song với Kiểm kho
+    let v;
+    try {
+      const res = await fetchFn(base.replace(/\/$/, '') + '/internal/summary?days=' + days + (fresh ? '&fresh=1' : ''), { headers: { 'X-Sync-Secret': secret }, signal: AbortSignal.timeout(6000) });
+      const j = await res.json().catch(() => ({})); if (!res.ok) throw new Error(j.error || res.status);
+      const t = (j.tables || []).find(x => x.title === 'Theo chi nhánh'); if (!t) throw new Error('KIỂM KHO CN trả dữ liệu không đúng định dạng');
+      v = { ok: true, rows: new Map(t.rows.map(r => [r[0], { waste: r0(cell(r[2])), used: r0(cell(r[3])), stock: r0(cell(r[4])) }])) };
+    } catch (e) { v = { ok: false, error: 'Chưa đọc được dữ liệu từ KIỂM KHO CN (' + (e.message || e) + ')', rows: new Map() }; }
+    if (v.ok && tongUrl) { try { v.rows.set(KHOTONG.name, await tong); } catch (e) { v.warn = 'Chưa đọc được dữ liệu từ Kho Tổng (' + (e.message || e) + ')'; } }
+    return v;
+  };
   let v;
-  try {
-    const res = await fetchFn(base.replace(/\/$/, '') + '/internal/summary?days=' + days, { headers: { 'X-Sync-Secret': secret }, signal: AbortSignal.timeout(6000) });
-    const j = await res.json().catch(() => ({})); if (!res.ok) throw new Error(j.error || res.status);
-    const t = (j.tables || []).find(x => x.title === 'Theo chi nhánh'); if (!t) throw new Error('KIỂM KHO CN trả dữ liệu không đúng định dạng');
-    v = { ok: true, rows: new Map(t.rows.map(r => [r[0], { waste: r0(cell(r[2])), used: r0(cell(r[3])), stock: r0(cell(r[4])) }])) };
-  } catch (e) { v = { ok: false, error: 'Chưa đọc được dữ liệu từ KIỂM KHO CN (' + (e.message || e) + ')', rows: new Map() }; }
-  if (v.ok && tongUrl) { try { v.rows.set(KHOTONG.name, await tong); } catch (e) { v.warn = 'Chưa đọc được dữ liệu từ Kho Tổng (' + (e.message || e) + ')'; } }
-  cache.set(key, { t: Date.now(), v }); return v;
+  if (fetchFn === fetch && request && !fresh) {
+    const raw = await edgeCacheJson(request, waitUntil, 'tc:kho:' + key, 60, async () => serKho(await compute()), { bypass: fresh, shouldCache: x => x?.ok && !x?.warn });
+    v = deserKho(raw);
+  } else {
+    v = await compute();
+  }
+  if (v.ok && !v.warn) cache.set(key, { t: Date.now(), v });
+  return v;
 }
 
 export async function buildReport({ q, branches, ids, from, to, today, kho, khoCum }) {
   const list = (ids.length ? ids : [0]).join(','), br = branches.filter(b => ids.includes(b.id));
-  const rev = new Map((await q(`select branch_id b, sum(cash) c, sum(transfer) t from tc_revenue where branch_id in (${list}) and date between ? and ? ${SINCE('tc_revenue')} group by branch_id`, from, to)).map(r => [r.b, r]));
-  const exp = await q(`select branch_id b, cat, method, sum(amount) a from tc_expenses where branch_id in (${list}) and date between ? and ? ${SINCE('tc_expenses')} group by branch_id, cat, method`, from, to);
-  const opens = new Map((await q(`select * from tc_opening where branch_id in (${list})`)).map(o => [o.branch_id, o])), cols = br.map(b => {
+  const [revRows, exp, openRows, napRow, cumRow, fundBal, adjRows, napPerRow] = await Promise.all([
+    q(`select branch_id b, date, sum(cash) c, sum(transfer) t from tc_revenue where branch_id in (${list}) and date between ? and ? ${SINCE('tc_revenue')} group by branch_id, date order by date`, from, to),
+    q(`select branch_id b, cat, method, sum(amount) a from tc_expenses where branch_id in (${list}) and date between ? and ? ${SINCE('tc_expenses')} group by branch_id, cat, method`, from, to),
+    q(`select * from tc_opening where branch_id in (${list})`),
+    q(`select coalesce(sum(f.amount), 0) v from tc_fund f join tc_expenses e on e.id = f.exp_id where e.branch_id in (${list})`),
+    q(`select coalesce((select sum(cash) from tc_revenue where branch_id in (${list}) and date <= ? ${SINCE('tc_revenue')}), 0) rc, coalesce((select sum(transfer) from tc_revenue where branch_id in (${list}) and date <= ? ${SINCE('tc_revenue')}), 0) rt,
+      coalesce((select sum(amount) from tc_expenses where branch_id in (${list}) and method = 'tienmat' and date <= ? ${SINCE('tc_expenses')}), 0) ec, coalesce((select sum(amount) from tc_expenses where branch_id in (${list}) and method = 'chuyenkhoan' and date <= ? ${SINCE('tc_expenses')}), 0) eb`, today, today, today, today),
+    fundBalance(q, ids),
+    q(`select l.*, u.name by_name from tc_opening_log l left join tc_users u on u.id = l.user_id where l.branch_id in (${list}) order by l.id desc limit 30`),
+    q(`select coalesce(sum(f.amount), 0) v from tc_fund f join tc_expenses e on e.id = f.exp_id where e.branch_id in (${list}) and f.date between ? and ?`, from, to),
+  ]);
+  const rev = new Map(), dayMap = new Map();
+  for (const r of revRows) {
+    const brv = rev.get(r.b) || { c: 0, t: 0 }; brv.c += r.c; brv.t += r.t; rev.set(r.b, brv);
+    const dv = dayMap.get(r.date) || { date: r.date, cash: 0, transfer: 0 }; dv.cash += r.c; dv.transfer += r.t; dayMap.set(r.date, dv);
+  }
+  const opens = new Map(openRows.map(o => [o.branch_id, o])), cols = br.map(b => {
     const op = opens.get(b.id), rv = rev.get(b.id) || { c: 0, t: 0 }, kd = b.id === KHOTONG.id ? kho.rows.get(KHOTONG.name) : null,
       auto = kd ? [...kd.daily].filter(([d]) => d >= from && d <= to && d >= (op?.start_date || '')).reduce((t, [, x]) => t + x, 0) : 0, // doanh thu Kho tự lấy từ Kho Tổng, không nhập tay
       mine = exp.filter(e => e.b === b.id), ops = Object.fromEntries(ALL_EXP.map(c => [c, mine.filter(e => e.cat === c).reduce((s, e) => s + e.a, 0)])), sm = l => l.reduce((s, c) => s + ops[c], 0);
@@ -65,17 +101,14 @@ export async function buildReport({ q, branches, ids, from, to, today, kho, khoC
   const sum = f => cols.reduce((s, c) => s + (c[f] || 0), 0), okAll = cols.length > 0 && cols.every(c => c.cogs_ok);
   const total = finish({ id: 0, name: 'Tổng', open_cash: sum('open_cash'), open_bank: sum('open_bank'), rev_cash: sum('rev_cash'), rev_transfer: sum('rev_transfer'), rev_auto: sum('rev_auto'), revenue: sum('revenue'), ops: Object.fromEntries(ALL_EXP.map(c => [c, cols.reduce((s, x) => s + x.ops[c], 0)])), mua_total: sum('mua_total'), van_total: sum('van_total'), op_total: sum('op_total'),
     purchases: sum('purchases'), out_cash: sum('out_cash'), out_bank: sum('out_bank'), out_fund: sum('out_fund'), cogs_ok: okAll, cogs_used: okAll ? sum('cogs_used') : null, cogs_waste: okAll ? sum('cogs_waste') : null, stock: okAll ? sum('stock') : null });
-  const days = await q(`select date, sum(cash) cash, sum(transfer) transfer from tc_revenue where branch_id in (${list}) and date between ? and ? ${SINCE('tc_revenue')} group by date order by date`, from, to);
+  const days = [...dayMap.values()];
   const kd = ids.includes(KHOTONG.id) ? kho.rows.get(KHOTONG.name) : null;
   if (kd) { const st = opens.get(KHOTONG.id)?.start_date || ''; for (const [d, x] of kd.daily) if (x && d >= from && d <= to && d >= st) { const row = days.find(r => r.date === d); if (row) row.transfer += x; else days.push({ date: d, cash: 0, transfer: x }); } days.sort((a, b) => a.date.localeCompare(b.date)); }
-  const all = (await q('select count(*) n from tc_branches where active = 1'))[0].n === br.length, nap = (await q(`select coalesce(sum(f.amount), 0) v from tc_fund f join tc_expenses e on e.id = f.exp_id where e.branch_id in (${list})`))[0].v;
-  const cum = (await q(`select coalesce((select sum(cash) from tc_revenue where branch_id in (${list}) and date <= ? ${SINCE('tc_revenue')}), 0) rc, coalesce((select sum(transfer) from tc_revenue where branch_id in (${list}) and date <= ? ${SINCE('tc_revenue')}), 0) rt,
-    coalesce((select sum(amount) from tc_expenses where branch_id in (${list}) and method = 'tienmat' and date <= ? ${SINCE('tc_expenses')}), 0) ec, coalesce((select sum(amount) from tc_expenses where branch_id in (${list}) and method = 'chuyenkhoan' and date <= ? ${SINCE('tc_expenses')}), 0) eb`, today, today, today, today))[0];
-  const fundBal = await fundBalance(q, ids), nameOf = new Map(branches.map(b => [b.id, b.name]));
+  const all = branches.length === br.length, nap = napRow[0].v, cum = cumRow[0], nameOf = new Map(branches.map(b => [b.id, b.name]));
   // Các lần nhập/sửa số dư đầu kỳ hiện ngay trong báo cáo (chi nhánh đang xem).
-  const adjustments = (await q(`select l.*, u.name by_name from tc_opening_log l left join tc_users u on u.id = l.user_id where l.branch_id in (${list}) order by l.id desc limit 30`)).map(l => ({ ...l, branch: nameOf.get(l.branch_id) || '' }));
+  const adjustments = adjRows.map(l => ({ ...l, branch: nameOf.get(l.branch_id) || '' }));
   return { from, to, debts: kd ? { receivable: kd.receivable, payable: kd.payable } : null, adjustments, kho_ok: kho.ok && !(kho.warn && ids.includes(KHOTONG.id)), kho_error: kho.ok ? (ids.includes(KHOTONG.id) ? kho.warn || '' : '') : kho.error, cols, total, days, chain: all,
-    fund: { balance: fundBal, nap_period: (await q(`select coalesce(sum(f.amount), 0) v from tc_fund f join tc_expenses e on e.id = f.exp_id where e.branch_id in (${list}) and f.date between ? and ?`, from, to))[0].v, nap_total: nap },
+    fund: { balance: fundBal, nap_period: napPerRow[0].v, nap_total: nap },
     // shortcut: doanh thu bán hàng của Kho cộng vào ngân hàng từ ngày bắt đầu ghi sổ, nhưng Kho Tổng chỉ trả tối đa 90 ngày gần nhất; sổ dài hơn thì cần số liệu thêm
     assets: { cash: total.open_cash + cum.rc - cum.ec, bank: total.open_bank + cum.rt - cum.eb + (kd && khoCum ? [...khoCum].filter(([d, x]) => d <= today && d >= (opens.get(KHOTONG.id)?.start_date || '')).reduce((t, [, x]) => t + x, 0) : 0), fund: fundBal, stock: okAll ? sum('stock') : null } };
 }
@@ -84,6 +117,17 @@ export const fundBalance = async (q, ids) => { const list = (ids.length ? ids : 
   return (await q(`select coalesce((select sum(fund) from tc_opening where branch_id in (${list})), 0)
     + coalesce((select sum(f.amount) from tc_fund f join tc_expenses e on e.id = f.exp_id where e.branch_id in (${list}) and f.date >= coalesce((select start_date from tc_opening o where o.branch_id = e.branch_id), '')), 0)
     - coalesce((select sum(amount) from tc_expenses where branch_id in (${list}) and method = 'tkchitieu' ${SINCE('tc_expenses')}), 0) v`))[0].v; };
+export const fundBalancesByBranch = async (q, ids) => {
+  const list = (ids.length ? ids : [0]).join(',');
+  const rows = await q(`select branch_id, coalesce(sum(delta), 0) v from (
+    select branch_id, fund::bigint as delta from tc_opening where branch_id in (${list})
+    union all
+    select e.branch_id, f.amount::bigint as delta from tc_fund f join tc_expenses e on e.id = f.exp_id where e.branch_id in (${list}) and f.date >= coalesce((select start_date from tc_opening o where o.branch_id = e.branch_id), '')
+    union all
+    select branch_id, (-amount)::bigint as delta from tc_expenses where branch_id in (${list}) and method = 'tkchitieu' ${SINCE('tc_expenses')}
+  ) t group by branch_id`);
+  return new Map(rows.map(r => [r.branch_id, r.v]));
+};
 
 function finish(c) {
   c.cogs = c.cogs_ok ? c.cogs_used + c.cogs_waste : null; // giá vốn = xuất dùng (kiểm kho) + hàng hủy đã duyệt
@@ -95,11 +139,18 @@ function finish(c) {
 // Dashboard Tổng của KẺNG BBQ TỔNG: cùng định dạng { site, kpis, charts, tables, alerts }.
 export async function financeSummary({ q, branches, today, days, branch, kho }) {
   const { from } = periodRange(String(days), today), ids = branches.filter(b => !branch || b.id === branch).map(b => b.id);
-  const r = await buildReport({ q, branches, ids, from, to: today, today, kho }), t = r.total, v = x => (x == null ? 'Chưa có' : { v: r0(x), fmt: 'vnd' });
+  const list = (ids.length ? ids : [0]).join(',');
+  const [r, revYest, balMap] = await Promise.all([
+    buildReport({ q, branches, ids, from, to: today, today, kho }),
+    q(`select distinct branch_id from tc_revenue where branch_id in (${list}) and date = ?`, addDays(today, -1)),
+    fundBalancesByBranch(q, ids),
+  ]);
+  const t = r.total, v = x => (x == null ? 'Chưa có' : { v: r0(x), fmt: 'vnd' });
   const dates = Array.from({ length: days }, (_, i) => addDays(from, i)), byDay = new Map(r.days.map(d => [d.date, d])), alerts = [];
-  const miss = []; for (const c of r.cols) if (c.id !== KHOTONG.id && !(await q('select 1 from tc_revenue where branch_id = ? and date = ?', c.id, addDays(today, -1))).length) miss.push(c);
+  const hasYest = new Set(revYest.map(x => x.branch_id));
+  const miss = r.cols.filter(c => c.id !== KHOTONG.id && !hasYest.has(c.id));
   if (miss.length) alerts.push({ level: 'warn', text: `${miss.length} chi nhánh chưa nhập doanh thu hôm qua: ${miss.map(c => c.name).join(', ')}` });
-  for (const c of r.cols) { const bal = await fundBalance(q, [c.id]); if (bal < 5e6 && (c.id !== KHOTONG.id || bal < 0)) alerts.push({ level: bal < 0 ? 'bad' : 'warn', text: `TK chi tiêu ${c.name} còn ${r0(bal).toLocaleString('vi-VN')} ₫, cần nạp thêm` }); }
+  for (const c of r.cols) { const bal = balMap.get(c.id) || 0; if (bal < 5e6 && (c.id !== KHOTONG.id || bal < 0)) alerts.push({ level: bal < 0 ? 'bad' : 'warn', text: `TK chi tiêu ${c.name} còn ${r0(bal).toLocaleString('vi-VN')} ₫, cần nạp thêm` }); }
   if (t.net != null && t.net < 0) alerts.push({ level: 'bad', text: `Lãi ròng ${days} ngày đang âm (${r0(t.net).toLocaleString('vi-VN')} ₫)` });
   if (!r.kho_ok) alerts.push({ level: 'warn', text: r.kho_error });
   const k = (label, value, fmt) => ({ label, value: typeof value === 'number' ? r0(value) : value, ...(fmt ? { fmt } : {}) });

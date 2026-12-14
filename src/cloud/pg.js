@@ -1,47 +1,106 @@
-// Lớp truy cập Postgres dùng chung. Viết câu SQL với dấu ? như bản SQLite cũ, ở đây đổi thành $1, $2...
-// Bộ chạy (executor) có 2 loại: postgres.js (Supabase thật) và PGlite (kiểm thử trên máy).
-import postgres from 'postgres';
+// Lớp truy cập Postgres dùng chung (node-postgres `pg`).
+// Dùng `pg` (Extended Query chuẩn 1-RTT, tránh lỗi prepare:false + unsafe 2-RTT & DISCARD ALL của postgres.js qua Hyperdrive).
+import { Pool, types } from 'pg';
+
+// bigint (20) và numeric (1700) trả về Number như SQLite cũ.
+types.setTypeParser(20, Number);
+types.setTypeParser(1700, Number);
 
 const toPg = text => { let n = 0; return text.replace(/\?/g, () => '$' + ++n); };
 
-function wrap(exec, transaction) {
+function wrap(exec, transaction, stats = null) {
+  const timed = async (text, p) => {
+    const t0 = performance.now();
+    try { return await exec(text, p); }
+    finally { if (stats) { stats.q++; stats.ms += performance.now() - t0; } }
+  };
   const db = {
-    all: async (text, ...p) => (await exec(toPg(text), p)).rows,
-    get: async (text, ...p) => (await exec(toPg(text), p)).rows[0],
-    run: async (text, ...p) => ({ changes: (await exec(toPg(text), p)).count }),
-    insert: async (text, ...p) => (await exec(toPg(text) + ' RETURNING id', p)).rows[0].id,
-    // Chạy fn trong 1 transaction: lỗi thì hoàn tác toàn bộ. Không lồng transaction.
+    all: async (text, ...p) => (await timed(toPg(text), p)).rows,
+    get: async (text, ...p) => (await timed(toPg(text), p)).rows[0],
+    run: async (text, ...p) => ({ changes: (await timed(toPg(text), p)).count }),
+    insert: async (text, ...p) => (await timed(toPg(text) + ' RETURNING id', p)).rows[0].id,
     tx: fn => {
       if (!transaction) throw new Error('Không lồng transaction');
-      return transaction(exec2 => fn(wrap(exec2, null)));
+      return transaction(exec2 => fn(wrap(exec2, null, stats)));
     },
   };
   return db;
 }
 
-// Supabase: kết nối bằng chuỗi kết nối "Transaction pooler" (cổng 6543), mỗi yêu cầu mở 1 kết nối ngắn.
-// ssl mặc định bật (trừ máy cục bộ). Qua Hyperdrive thì tắt: Hyperdrive tự lo mã hóa tới Supabase.
-export function connectPostgres(url, { ssl = !/localhost|127.0.0.1/.test(url) } = {}) {
-  const sql = postgres(url, {
-    ssl: ssl ? 'require' : false, max: 5, prepare: false, fetch_types: false, idle_timeout: 5, connect_timeout: 10,
-    types: { // bigint (đếm, tiền) và numeric (SUM) trả về số thường như SQLite cũ
-      bigint: { to: 20, from: [20], parse: Number, serialize: String },
-      numeric: { to: 1700, from: [1700], parse: Number, serialize: String },
-    },
+// Kết nối qua Hyperdrive (Direct IPv6 tới Supabase, ssl: false vì Hyperdrive lo TLS).
+export function connectPostgres(url, { ssl = !/localhost|127.0.0.1/.test(url), max = 3 } = {}) {
+  const pool = new Pool({
+    connectionString: url,
+    ssl: ssl ? { rejectUnauthorized: false } : false,
+    max,
+    idleTimeoutMillis: 5000,
+    connectionTimeoutMillis: 10000,
   });
-  const exec = s => async (text, params) => { const r = await s.unsafe(text, params); return { rows: r, count: r.count }; };
-  return { db: wrap(exec(sql), fn => sql.begin(tx => fn(exec(tx)))), close: () => sql.end({ timeout: 2 }) };
+  const stats = { q: 0, ms: 0 };
+  const exec = client => async (text, params) => {
+    const r = await client.query(text, params);
+    return { rows: r.rows, count: r.rowCount ?? r.rows.length };
+  };
+  const transaction = async fn => {
+    const client = await pool.connect();
+    try {
+      await client.query('BEGIN');
+      const out = await fn(exec(client));
+      await client.query('COMMIT');
+      return out;
+    } catch (e) {
+      await client.query('ROLLBACK').catch(() => {});
+      throw e;
+    } finally {
+      client.release();
+    }
+  };
+  return { db: wrap(exec(pool), transaction, stats), stats, close: () => pool.end().catch(() => {}) };
 }
 
-// Chỉ dùng cho yêu cầu GET: cùng một câu đọc trong một yêu cầu thì chỉ hỏi database một lần (vd tra tên chi nhánh cho từng dòng). Có ghi thì bỏ hết số đã nhớ.
+// Chỉ dùng cho GET: memoize câu đọc giống nhau trong cùng 1 request.
 export function readCache(db) {
   const seen = new Map();
   const memo = kind => (text, ...p) => {
-    const k = kind + text + JSON.stringify(p); if (!seen.has(k)) seen.set(k, db[kind](text, ...p));
-    return seen.get(k).then(r => Array.isArray(r) ? r.map(x => ({ ...x })) : r && { ...r }); // trả bản sao để nơi nhận sửa không ảnh hưởng nhau
+    const k = kind + text + JSON.stringify(p);
+    if (!seen.has(k)) seen.set(k, db[kind](text, ...p));
+    return seen.get(k).then(r => Array.isArray(r) ? r.map(x => ({ ...x })) : r && { ...r });
   };
   const write = kind => (...a) => { seen.clear(); return db[kind](...a); };
   return { all: memo('all'), get: memo('get'), run: write('run'), insert: write('insert'), tx: write('tx') };
+}
+
+// Edge Cache API (Cloudflare Workers/Pages): cache JSON theo key với TTL giây; fallback trong môi trường test (Node).
+export async function edgeCacheJson(request, waitUntil, key, ttlSec, compute, { bypass = false, swrSec = 0, shouldCache = null } = {}) {
+  const cache = globalThis.caches?.default;
+  if (!cache || !request || bypass) return await compute();
+  const origin = new URL(request.url).origin;
+  const cacheReq = new Request(`${origin}/__edge_cache/${encodeURIComponent(key)}`, { method: 'GET' });
+  const put = data => {
+    if (shouldCache && !shouldCache(data)) return;
+    const body = JSON.stringify({ t: Date.now(), d: data });
+    const res = new Response(body, {
+      headers: {
+        'Content-Type': 'application/json; charset=utf-8',
+        'Cache-Control': `public, max-age=${ttlSec}`,
+      },
+    });
+    const p = cache.put(cacheReq, res).catch(() => {});
+    if (waitUntil) waitUntil(p);
+  };
+  try {
+    const hit = await cache.match(cacheReq);
+    if (hit) {
+      const parsed = await hit.json();
+      if (swrSec > 0 && Date.now() - parsed.t > swrSec * 1000 && waitUntil) {
+        waitUntil(Promise.resolve().then(compute).then(put).catch(() => {}));
+      }
+      return parsed.d;
+    }
+  } catch {}
+  const data = await compute();
+  put(data);
+  return data;
 }
 
 // PGlite = Postgres thật chạy trong bộ nhớ, dùng cho kiểm thử.

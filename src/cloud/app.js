@@ -7,8 +7,9 @@
 //   node server.js --demo    → dữ liệu mẫu trong bộ nhớ
 import crypto from 'node:crypto';
 import { AsyncLocalStorage } from 'node:async_hooks';
-import { buildReport, financeSummary, fetchKho, fundBalance, periodRange, addDays, CATS, KHOTONG, MUA_CATS, CHITIEU_CATS, OP_CATS, METHODS, NAP, KHO } from './report.js';
+import { buildReport, financeSummary, fetchKho, fundBalance, fundBalancesByBranch, periodRange, addDays, CATS, KHOTONG, MUA_CATS, CHITIEU_CATS, OP_CATS, METHODS, NAP, KHO } from './report.js';
 import { verifySsoWeb, ssoFail } from './sso.js';
+import { edgeCacheJson } from './pg.js';
 
 
 class HttpError extends Error { constructor(status, message) { super(message); this.status = status; } }
@@ -65,12 +66,16 @@ export function createApp({ demo = false, syncSecret = '', khoUrl = 'https://ken
   const inList = ids => ids.length ? ids.join(',') : '0';
   const okDate = async (v, branch = 0) => { const d = date(v), t = todayStr();
     const st = branch && (await q1('select start_date s from tc_opening where branch_id = ?', branch))?.s; if (st && d < st) throw bad(`Chi nhánh bắt đầu ghi sổ từ ${st}, không nhập ngày trước đó (đã nằm trong số dư đầu kỳ)`); if (d > t) throw bad('Không nhập được ngày trong tương lai'); if (d < addDays(t, -BACK_DAYS)) throw bad(`Chỉ nhập lùi tối đa ${BACK_DAYS} ngày`); return d; };
-  const kho = days => fetchKho(khoUrl, syncSecret, days, fetchFn, khoTongUrl);
+  const kho = (days, opts = {}) => { const st = als.getStore(); return fetchKho(khoUrl, syncSecret, days, fetchFn, khoTongUrl, { request: st?.request, waitUntil: st?.waitUntil, ...opts }); };
   const nameOf = async id => (await q1('select name from tc_branches where id = ?', id))?.name || '';
 
   // ---------- API ----------
-  const routes = [];
-  const R = (method, pattern, fn, open = false) => routes.push({ method, re: new RegExp('^' + pattern.replace(/:(\w+)/g, '(?<$1>[^/]+)') + '$'), fn, open });
+  const exactRoutes = new Map(), paramRoutes = [];
+  const R = (method, pattern, fn, open = false) => {
+    const item = { method, fn, open };
+    if (pattern.includes(':')) paramRoutes.push({ ...item, re: new RegExp('^' + pattern.replace(/:(\w+)/g, '(?<$1>[^/]+)') + '$') });
+    else exactRoutes.set(method + ' ' + pattern, item);
+  };
   R('GET', '/api/auth/hint', () => ({ hint: demo ? 'Tài khoản demo: admin (TỔNG, xem tất cả + nạp TK chi tiêu), ql1 (quản lý Q1), lead1 (leader Q1), ql2 (quản lý Q3) · Mật khẩu: demo1234' : '' }), true);
   R('POST', '/api/auth/login', async ({ body }, res) => {
     const u = await q1('select * from tc_users where username = ?', String(body.username ?? '').trim().toLowerCase());
@@ -87,17 +92,32 @@ export function createApp({ demo = false, syncSecret = '', khoUrl = 'https://ken
 
   // báo cáo (tổng quan, kết quả kinh doanh, dòng tiền, tài sản): quản lý và tổng
   R('GET', '/api/report', async ({ user, req, query }) => {
-    needMgr(user); const ids = await scopeIds(user, req, query), t = todayStr(), p = periodRange(['7', '30', '90', 'thang'].includes(query.period) ? query.period : '7', t);
-    const ks = (await q1('select start_date s from tc_opening where branch_id = ?', KHOTONG.id))?.s, cumDays = ks ? Math.min(90, Math.max(1, Math.round((Date.parse(t) - Date.parse(ks)) / 86400e3) + 1)) : 90;
-    const [khoNow, khoAll] = await Promise.all([kho(p.days), ids.includes(KHOTONG.id) ? kho(cumDays) : null]);
+    needMgr(user);
+    const t = todayStr(), p = periodRange(['7', '30', '90', 'thang'].includes(query.period) ? query.period : '7', t);
+    const khoNowP = kho(p.days);
+    const [ids, branches, ksRow] = await Promise.all([
+      scopeIds(user, req, query),
+      activeBranches(),
+      q1('select start_date s from tc_opening where branch_id = ?', KHOTONG.id),
+    ]);
+    const ks = ksRow?.s, cumDays = ks ? Math.min(90, Math.max(1, Math.round((Date.parse(t) - Date.parse(ks)) / 86400e3) + 1)) : 90;
+    const [khoNow, khoAll] = await Promise.all([
+      khoNowP,
+      ids.includes(KHOTONG.id) ? (cumDays === p.days ? khoNowP : kho(cumDays)) : null,
+    ]);
     const khoCum = khoAll ? khoAll.rows.get(KHOTONG.name)?.daily : null; // doanh thu Kho từ ngày bắt đầu ghi sổ đến nay, để cộng vào tiền ngân hàng
-    return { ...await buildReport({ q, branches: await activeBranches(), ids, from: p.from, to: p.to, today: t, kho: khoNow, khoCum }), period: query.period || '7', today: t };
+    return { ...await buildReport({ q, branches, ids, from: p.from, to: p.to, today: t, kho: khoNow, khoCum }), period: query.period || '7', today: t };
   });
 
   // doanh thu: mỗi chi nhánh một dòng mỗi ngày, nhập lại cùng ngày thì ghi đè
   R('GET', '/api/revenue', async ({ user, req, query }) => {
     needMgr(user); const ids = await scopeIds(user, req, query), t = todayStr(), from = query.from ? date(query.from) : addDays(t, -29), to = query.to ? date(query.to) : t;
-    return await amap(await q(`select r.*, u.name by_name from tc_revenue r left join tc_users u on u.id = r.user_id where r.branch_id in (${inList(ids)}) and r.date between ? and ? order by r.date desc, r.branch_id limit 400`, from, to), async r => ({ ...r, branch: await nameOf(r.branch_id), total: r.cash + r.transfer }));
+    const [br, rows] = await Promise.all([
+      activeBranches(),
+      q(`select r.*, u.name by_name from tc_revenue r left join tc_users u on u.id = r.user_id where r.branch_id in (${inList(ids)}) and r.date between ? and ? order by r.date desc, r.branch_id limit 400`, from, to),
+    ]);
+    const brMap = new Map(br.map(b => [b.id, b.name]));
+    return rows.map(r => ({ ...r, branch: brMap.get(r.branch_id) || '', total: r.cash + r.transfer }));
   });
   R('POST', '/api/revenue', async ({ user, body }) => {
     needMgr(user); const b = await pickBranch(user, body, false), d = await okDate(body.date, b), cash = money(body.cash, 'tiền mặt'), transfer = money(body.transfer, 'chuyển khoản'), note = str(body.note, 'ghi chú', 300, b === KHOTONG.id); // Kho: bán hàng tự lấy từ Kho Tổng, nhập tay chỉ là dịch vụ khác nên bắt buộc ghi chú
@@ -107,10 +127,14 @@ export function createApp({ demo = false, syncSecret = '', khoUrl = 'https://ken
   R('POST', '/api/revenue/:id/delete', async ({ user, params }) => { needMgr(user); const rv = await q1('select branch_id from tc_revenue where id = ?', int(params.id, 'dòng', { min: 1 })); if (!rv || (isAcc(user) ? !(await grantedIds(user)).includes(rv.branch_id) : rv.branch_id !== await writeBranch(user))) throw bad('Không tìm thấy', 404); await run('delete from tc_revenue where id = ?', Number(params.id)); return { ok: true }; });
 
   // chi tiêu
-  const expOut = async e => ({ ...e, branch: await nameOf(e.branch_id), method_label: METHODS[e.method] });
   R('GET', '/api/expenses', async ({ user, req, query }) => {
     const ids = await scopeIds(user, req, query), t = todayStr(), from = query.from ? date(query.from) : addDays(t, -29), to = query.to ? date(query.to) : t, own = (user.role === 'leader' ? ' and e.user_id = ' + Number(user.id) : '') + (query.type === 'chitieu' ? " and e.method = 'tkchitieu'" : query.type === 'chiphi' ? " and e.method <> 'tkchitieu'" : ''); // leader chỉ thấy khoản của mình
-    return await amap(await q(`select e.*, u.name by_name from tc_expenses e left join tc_users u on u.id = e.user_id where e.branch_id in (${inList(ids)}) and e.date between ? and ?${own} order by e.date desc, e.id desc limit 500`, from, to), expOut);
+    const [br, rows] = await Promise.all([
+      activeBranches(),
+      q(`select e.*, u.name by_name from tc_expenses e left join tc_users u on u.id = e.user_id where e.branch_id in (${inList(ids)}) and e.date between ? and ?${own} order by e.date desc, e.id desc limit 500`, from, to),
+    ]);
+    const brMap = new Map(br.map(b => [b.id, b.name]));
+    return rows.map(e => ({ ...e, branch: brMap.get(e.branch_id) || '', method_label: METHODS[e.method] }));
   });
   // Chi tiêu (quản lý chi nhánh, leader): luôn là chi phí mua hàng, luôn trừ vào TK chi tiêu dùng chung.
   R('POST', '/api/expenses', async ({ user, body }) => {
@@ -137,13 +161,24 @@ export function createApp({ demo = false, syncSecret = '', khoUrl = 'https://ken
 
   // tài khoản chi tiêu (riêng từng chi nhánh): quán nạp tiền từ tài khoản ngân hàng (ghi là chi phí mua hàng "Nạp tiền chi tiêu"), leader và quản lý chi bằng chi tiêu
   R('GET', '/api/fund', async ({ user, req, query }) => {
-    const ids = await scopeIds(user, req, query), list = inList(ids), by_branch = []; if (ids.length > 1) for (const id of ids) by_branch.push({ name: await nameOf(id), balance: await fundBalance(q, [id]) });
+    const ids = await scopeIds(user, req, query), list = inList(ids);
     const t = todayStr(), from = query.from ? date(query.from) : addDays(t, -29), to = query.to ? date(query.to) : t, who = Number(query.user) || 0, uf = who ? ` and e.user_id = ${who}` : '', ff = who ? ` and f.user_id = ${who}` : '';
-    const spent = await amap(await q(`select e.date, e.created_at, e.branch_id, e.cat, e.amount, e.note, e.user_id, u.name by_name, e.id from tc_expenses e left join tc_users u on u.id = e.user_id where e.method = 'tkchitieu' and e.branch_id in (${list}) and e.date between ? and ?${uf}`, from, to), async e => ({ kind: 'chi', ...e, branch: await nameOf(e.branch_id), amount: -e.amount }));
-    const naps = await amap(await q(`select f.id, f.date, f.created_at, f.amount, f.note, f.user_id, e.branch_id, u.name by_name from tc_fund f left join tc_users u on u.id = f.user_id join tc_expenses e on e.id = f.exp_id where e.branch_id in (${list}) and f.date between ? and ?${ff}`, from, to), async f => ({ kind: 'nap', ...f, branch: await nameOf(f.branch_id) }));
+    const [br, balMap, spentRows, napRows, napTot, spentTot, people] = await Promise.all([
+      activeBranches(),
+      fundBalancesByBranch(q, ids),
+      q(`select e.date, e.created_at, e.branch_id, e.cat, e.amount, e.note, e.user_id, u.name by_name, e.id from tc_expenses e left join tc_users u on u.id = e.user_id where e.method = 'tkchitieu' and e.branch_id in (${list}) and e.date between ? and ?${uf}`, from, to),
+      q(`select f.id, f.date, f.created_at, f.amount, f.note, f.user_id, e.branch_id, u.name by_name from tc_fund f left join tc_users u on u.id = f.user_id join tc_expenses e on e.id = f.exp_id where e.branch_id in (${list}) and f.date between ? and ?${ff}`, from, to),
+      q1(`select coalesce(sum(f.amount), 0) v from tc_fund f join tc_expenses e on e.id = f.exp_id where e.branch_id in (${list})`),
+      q1(`select coalesce(sum(amount), 0) v from tc_expenses where method = 'tkchitieu' and branch_id in (${list})`),
+      q(`select distinct u.id, u.name from tc_users u where u.id in (select user_id from tc_expenses where branch_id in (${list}) and (method = 'tkchitieu' or cat = ?)) order by u.name`, NAP),
+    ]);
+    const brMap = new Map(br.map(b => [b.id, b.name]));
+    const by_branch = ids.length > 1 ? ids.map(id => ({ name: brMap.get(id) || '', balance: balMap.get(id) || 0 })) : [];
+    const balance = ids.reduce((s, id) => s + (balMap.get(id) || 0), 0);
+    const spent = spentRows.map(e => ({ kind: 'chi', ...e, branch: brMap.get(e.branch_id) || '', amount: -e.amount }));
+    const naps = napRows.map(f => ({ kind: 'nap', ...f, branch: brMap.get(f.branch_id) || '' }));
     const rows = [...spent, ...naps].sort((a, b) => b.date.localeCompare(a.date) || b.created_at.localeCompare(a.created_at));
-    return { by_branch, balance: await fundBalance(q, ids), nap_total: (await q1(`select coalesce(sum(f.amount), 0) v from tc_fund f join tc_expenses e on e.id = f.exp_id where e.branch_id in (${list})`)).v, spent_total: (await q1(`select coalesce(sum(amount), 0) v from tc_expenses where method = 'tkchitieu' and branch_id in (${list})`)).v, can_nap: user.role !== 'leader', rows, sum_chi: -spent.reduce((s, x) => s + x.amount, 0), sum_nap: naps.reduce((s, x) => s + x.amount, 0),
-      people: await q(`select distinct u.id, u.name from tc_users u where u.id in (select user_id from tc_expenses where branch_id in (${list}) and (method = 'tkchitieu' or cat = ?)) order by u.name`, NAP) };
+    return { by_branch, balance, nap_total: napTot.v, spent_total: spentTot.v, can_nap: user.role !== 'leader', rows, sum_chi: -spent.reduce((s, x) => s + x.amount, 0), sum_nap: naps.reduce((s, x) => s + x.amount, 0), people };
   });
   R('POST', '/api/fund/nap', async ({ user, body }) => { // nạp: trừ ngân hàng của quán (ghi chi phí chuyển khoản cho một chi nhánh) và cộng vào quỹ chi tiêu
     needMgr(user); const b = await pickBranch(user, body, true); if (!await q1('select 1 from tc_branches where id = ? and active = 1', b)) throw bad('Chi nhánh không hợp lệ');
@@ -159,8 +194,15 @@ export function createApp({ demo = false, syncSecret = '', khoUrl = 'https://ken
 
   // số dư đầu kỳ: mọi quản lý xem được (chi nhánh mình), chỉ quản lý chuỗi (TỔNG) nhập và sửa; mỗi lần sửa ghi lại số cũ, số mới, người sửa, lý do
   R('GET', '/api/opening', async ({ user }) => { needMgr(user);
-    const vis = (await myBranches(user)).map(b => b.id), rows = await amap(await myBranches(user), async b => ({ id: b.id, name: b.name, ...(await q1('select start_date, cash, bank, fund from tc_opening where branch_id = ?', b.id) || { start_date: '', cash: 0, bank: 0, fund: 0 }) }));
-    return { can_edit: isChain(user), rows, log: await amap(await q(`select l.*, u.name by_name from tc_opening_log l left join tc_users u on u.id = l.user_id where l.branch_id in (${inList(vis)}) order by l.id desc limit 50`), async l => ({ ...l, branch: l.branch_id ? await nameOf(l.branch_id) : 'Quỹ TK chi tiêu' })) };
+    const mine = await myBranches(user), vis = mine.map(b => b.id);
+    const [opens, logs, br] = await Promise.all([
+      q(`select branch_id, start_date, cash, bank, fund from tc_opening where branch_id in (${inList(vis)})`),
+      q(`select l.*, u.name by_name from tc_opening_log l left join tc_users u on u.id = l.user_id where l.branch_id in (${inList(vis)}) order by l.id desc limit 50`),
+      activeBranches(),
+    ]);
+    const opMap = new Map(opens.map(o => [o.branch_id, o])), brMap = new Map(br.map(b => [b.id, b.name]));
+    const rows = mine.map(b => { const o = opMap.get(b.id); return { id: b.id, name: b.name, start_date: o?.start_date || '', cash: o?.cash || 0, bank: o?.bank || 0, fund: o?.fund || 0 }; });
+    return { can_edit: isChain(user), rows, log: logs.map(l => ({ ...l, branch: l.branch_id ? (brMap.get(l.branch_id) || '') : 'Quỹ TK chi tiêu' })) };
   });
   R('POST', '/api/opening', async ({ user, body }) => {
     if (!isChain(user)) throw bad('Chỉ quản lý chuỗi được nhập và sửa số dư đầu kỳ', 403);
@@ -175,43 +217,64 @@ export function createApp({ demo = false, syncSecret = '', khoUrl = 'https://ken
   // TỔNG quyết định mỗi Kế Toán được xem và nhập tài chính của những chi nhánh nào (kể cả Kho Tổng)
   const tongOnly = u => { if (!isChain(u)) throw bad('Chỉ quản lý chuỗi (TỔNG) phân quyền cho Kế Toán', 403); };
   R('GET', '/api/grants', async ({ user }) => { tongOnly(user);
-    return { branches: await activeBranches(), accountants: await amap(await q("select id, username, name, active from tc_users where role = 'ketoan' order by name"), async a => ({ ...a, branch_ids: (await q('select branch_id from tc_grants where user_id = ?', a.id)).map(r => r.branch_id) })) };
+    const [branches, accs, grants] = await Promise.all([
+      activeBranches(),
+      q("select id, username, name, active from tc_users where role = 'ketoan' order by name"),
+      q('select user_id, branch_id from tc_grants'),
+    ]);
+    const gMap = new Map();
+    for (const g of grants) (gMap.get(g.user_id) || gMap.set(g.user_id, []).get(g.user_id)).push(g.branch_id);
+    return { branches, accountants: accs.map(a => ({ ...a, branch_ids: gMap.get(a.id) || [] })) };
   });
   R('POST', '/api/grants', async ({ user, body }) => { tongOnly(user);
     const uid = int(body.user_id, 'tài khoản', { min: 1 }); if (!await q1("select 1 from tc_users where id = ? and role = 'ketoan'", uid)) throw bad('Không phải tài khoản Kế Toán', 404);
     const ids = [...new Set((Array.isArray(body.branch_ids) ? body.branch_ids : []).map(Number))], ok = (await activeBranches()).map(b => b.id); if (ids.some(i => !ok.includes(i))) throw bad('Chi nhánh không hợp lệ');
-    await tx(async () => { await run('delete from tc_grants where user_id = ?', uid); for (const i of ids) await run('insert into tc_grants (user_id, branch_id) values (?, ?)', uid, i); }); return { ok: true };
+    await tx(async () => {
+      await run('delete from tc_grants where user_id = ?', uid);
+      if (ids.length) await run('insert into tc_grants (user_id, branch_id) select ?, u.b from unnest(?::int[]) as u(b)', uid, ids);
+    });
+    return { ok: true };
   });
 
   // ---------- nhận chi nhánh + tài khoản từ KẺNG BBQ TỔNG ----------
   async function sync(body) {
     const branches = (Array.isArray(body.branches) ? body.branches : []).map(b => ({ id: int(b.id, 'chi nhánh', { min: 1 }), name: str(b.name, 'tên chi nhánh', 80), address: str(b.address, 'địa chỉ', 200, false), active: b.active !== false ? 1 : 0 })), a = body.account;
+    let pwHash = null, username = '';
+    if (a) {
+      username = str(a.username, 'tên đăng nhập', 30).toLowerCase(); if (!USERNAME.test(username)) throw bad('Tên đăng nhập 3 đến 30 ký tự, chỉ gồm chữ không dấu, số, . _ -');
+      if (a.password) { if (String(a.password).length < 6) throw bad('Mật khẩu tối thiểu 6 ký tự'); pwHash = await hashPw(String(a.password)); }
+    }
     await tx(async () => {
-      for (const b of branches) await run('insert into tc_branches (id, name, address, active) values (?,?,?,?) on conflict(id) do update set name = excluded.name, address = excluded.address, active = excluded.active', b.id, b.name, b.address, b.active);
+      if (branches.length) {
+        await run(`insert into tc_branches (id, name, address, active)
+          select u.id, u.name, u.addr, u.act from unnest(?::int[], ?::text[], ?::text[], ?::int[]) as u(id, name, addr, act)
+          on conflict(id) do update set name = excluded.name, address = excluded.address, active = excluded.active
+          where tc_branches.name is distinct from excluded.name or tc_branches.address is distinct from excluded.address or tc_branches.active is distinct from excluded.active`,
+          branches.map(b => b.id), branches.map(b => b.name), branches.map(b => b.address), branches.map(b => b.active));
+      }
       if (a) {
-        const username = str(a.username, 'tên đăng nhập', 30).toLowerCase(); if (!USERNAME.test(username)) throw bad('Tên đăng nhập 3 đến 30 ký tự, chỉ gồm chữ không dấu, số, . _ -');
         const bid = a.branch_id ? int(a.branch_id, 'chi nhánh', { min: 1 }) : null; if (bid && !await q1('select 1 from tc_branches where id = ?', bid)) throw bad('Chi nhánh chưa có ở TÀI CHÍNH');
         const role = ROLES.includes(a.role) ? a.role : 'quanly'; if (!bid && role === 'leader') throw bad('Leader phải thuộc một chi nhánh');
         const name = str(a.name, 'họ tên', 80), old = await q1('select * from tc_users where username = ?', username), active = a.active === false ? 0 : 1;
         if (old) {
           await run('update tc_users set name = ?, branch_id = ?, role = ?, active = ? where id = ?', name, bid, role, active, old.id);
-          if (a.password) { if (String(a.password).length < 6) throw bad('Mật khẩu tối thiểu 6 ký tự'); await run('update tc_users set pass = ? where id = ?', await hashPw(String(a.password)), old.id); }
-          if (!active || a.password) await run('delete from tc_sessions where user_id = ?', old.id);
-        } else { if (String(a.password ?? '').length < 6) throw bad('Mật khẩu tối thiểu 6 ký tự'); await run('insert into tc_users (username, name, role, pass, branch_id, active) values (?,?,?,?,?,?)', username, name, role, await hashPw(String(a.password)), bid, active); }
+          if (pwHash) await run('update tc_users set pass = ? where id = ?', pwHash, old.id);
+          if (!active || pwHash) await run('delete from tc_sessions where user_id = ?', old.id);
+        } else { if (!pwHash) throw bad('Mật khẩu tối thiểu 6 ký tự'); await run('insert into tc_users (username, name, role, pass, branch_id, active) values (?,?,?,?,?,?)', username, name, role, pwHash, bid, active); }
       }
     });
     return { ok: true };
   }
 
-  // ---------- Cloudflare: mỗi yêu cầu gọi handle(request, { db, assets }) ----------
+  // ---------- Cloudflare: mỗi yêu cầu gọi handle(request, { db, assets, waitUntil }) ----------
   const json = (status, data, headers = {}) => Response.json(data, { status, headers: { 'Cache-Control': 'no-store', ...headers } });
   const secretOk = request => { if (!syncSecret) throw bad('Chưa cài khóa bí mật SYNC_SECRET cho TÀI CHÍNH', 503); if (!sameSecret(request.headers.get('x-sync-secret'), syncSecret)) throw bad('Khóa bí mật không đúng', 403); };
   const readBody = async (request, max = 100e3) => {
     const text = await request.text(); if (text.length > max) throw bad('Dữ liệu quá lớn', 413);
     try { return text ? JSON.parse(text) : {}; } catch { throw bad('Dữ liệu gửi lên không đúng dạng'); }
   };
-  async function handle(request, { db, assets }) {
-    return als.run({ db }, async () => {
+  async function handle(request, { db, assets, waitUntil }) {
+    return als.run({ db, request, waitUntil }, async () => {
       const url = new URL(request.url), P = url.pathname, M = request.method, secure = url.protocol === 'https:' ? '; Secure' : '';
       try {
         if (P === '/sso' && M === 'GET') { // đăng nhập một lần từ KẺNG BBQ TỔNG; không có tên tài khoản trong mã thì vào bằng tài khoản quản lý chuỗi
@@ -226,11 +289,16 @@ export function createApp({ demo = false, syncSecret = '', khoUrl = 'https://ken
         if (P === '/internal/sync' && M === 'POST') { secretOk(request); return json(200, await sync(await readBody(request))); }
         if (P === '/internal/summary' && M === 'GET') { // Dashboard Tổng đọc số liệu tổng hợp (chỉ đọc)
           secretOk(request);
-          const days = Math.min(Math.max(Number(url.searchParams.get('days')) || 7, 1), 90);
-          return json(200, await financeSummary({ q, branches: await activeBranches(), today: todayStr(), days, branch: Number(url.searchParams.get('branch')) || 0, kho: await kho(days) }));
+          const days = Math.min(Math.max(Number(url.searchParams.get('days')) || 7, 1), 90), branch = Number(url.searchParams.get('branch')) || 0, fresh = url.searchParams.get('fresh') === '1';
+          const out = await edgeCacheJson(request, waitUntil, `tc:sum:${days}:${branch}`, 30, async () => {
+            const [branches, khoData] = await Promise.all([activeBranches(), kho(days, { fresh })]);
+            return await financeSummary({ q, branches, today: todayStr(), days, branch, kho: khoData });
+          }, { bypass: fresh });
+          return json(200, out);
         }
         if (!P.startsWith('/api/')) return assets ? assets(request) : new Response('Không tìm thấy', { status: 404 });
-        const route = routes.map(r => r.method === M && { r, m: r.re.exec(P) }).find(x => x && x.m);
+        const exact = exactRoutes.get(M + ' ' + P);
+        const route = exact ? { r: exact, m: { groups: {} } } : paramRoutes.map(r => r.method === M && { r, m: r.re.exec(P) }).find(x => x && x.m);
         if (!route) throw bad('Không tìm thấy', 404);
         let body = {};
         if (M === 'POST') { body = await readBody(request); const origin = request.headers.get('origin'); if (origin && new URL(origin).host !== url.host) throw bad('Nguồn gửi không hợp lệ', 403); }
