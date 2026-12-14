@@ -71,6 +71,7 @@ export function readCache(db) {
   return { all: memo('all'), get: memo('get'), run: write('run'), insert: write('insert'), tx: write('tx') };
 }
 
+const inflightSwr = new Set();
 // Edge Cache API (Cloudflare Workers/Pages): cache JSON theo key với TTL giây; fallback trong môi trường test (Node).
 export async function edgeCacheJson(request, waitUntil, key, ttlSec, compute, { bypass = false, swrSec = 0, swrMs = 0, shouldCache = null } = {}) {
   const cache = globalThis.caches?.default;
@@ -97,8 +98,9 @@ export async function edgeCacheJson(request, waitUntil, key, ttlSec, compute, { 
       const hit = await cache.match(cacheReq);
       if (hit) {
         const parsed = await hit.json();
-        if (swr > 0 && typeof parsed.t === 'number' && Date.now() - parsed.t > swr && waitUntil) {
-          waitUntil(Promise.resolve().then(compute).then(fresh => put(fresh, false)).catch(() => {}));
+        if (swr > 0 && typeof parsed.t === 'number' && Date.now() - parsed.t > swr && waitUntil && !inflightSwr.has(key)) {
+          inflightSwr.add(key);
+          waitUntil(Promise.resolve().then(compute).then(fresh => put(fresh, false)).catch(() => {}).finally(() => inflightSwr.delete(key)));
         }
         return parsed.d;
       }

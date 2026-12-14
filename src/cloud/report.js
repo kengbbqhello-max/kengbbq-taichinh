@@ -45,10 +45,10 @@ export async function fetchTongCached(tongUrl, secret, days, fetchFn = fetch, { 
   if (hit && Date.now() - hit.t < 60e3) return hit.v;
   let v;
   if (fetchFn === fetch && request) {
-    const raw = await edgeCacheJson(request, waitUntil, 'tc:tong:' + key, 60, async () => {
+    const raw = await edgeCacheJson(request, waitUntil, 'tc:tong:' + key, 300, async () => {
       try { return { ok: true, d: serTong(await fetchTong(tongUrl, secret, days, fetchFn, fresh)) }; }
       catch (e) { return { ok: false, error: e.message || String(e) }; }
-    }, { bypass: fresh, shouldCache: x => !!x?.ok });
+    }, { bypass: fresh, swrSec: 30, shouldCache: x => !!x?.ok });
     if (!raw?.ok) throw new Error(raw?.error || 'Lỗi đọc Kho Tổng');
     v = deserTong(raw.d);
   } else {
@@ -91,12 +91,94 @@ export async function fetchKho(base, secret, days, fetchFn = fetch, tongUrl = ''
   };
   let v;
   if (fetchFn === fetch && request) {
-    const raw = await edgeCacheJson(request, waitUntil, 'tc:kho:' + key, 60, async () => serKho(await compute()), { bypass: fresh, shouldCache: x => x?.ok && !x?.warn });
+    const raw = await edgeCacheJson(request, waitUntil, 'tc:kho:' + key, 300, async () => serKho(await compute()), { bypass: fresh, swrSec: 30, shouldCache: x => x?.ok && !x?.warn });
     v = deserKho(raw);
   } else {
     v = await compute();
   }
   if (fetchFn === fetch && v.ok && !v.warn) cache.set(key, { t: Date.now(), v });
+  return v;
+}
+
+// Đọc trực tiếp Shared Postgres (chỉ-đọc, 1-1 với kkSummary và khoSummary), bỏ gọi HTTP chéo Worker.
+export async function readKkDirect(q, days, branch, today) {
+  const d = Math.min(Math.max(Number(days) || 7, 1), 90), from = addDays(today, -(d - 1)), b = Number(branch) || 0;
+  const rows = await q(`with
+    br as (select id, name from kk_branches where active = 1 and (?::int = 0 or id = ?::int)),
+    w  as (select branch_id, coalesce(sum(qty * price), 0) v from kk_waste where status = 'duyet' and substr(decided_at, 1, 10) between ? and ? and (?::int = 0 or branch_id = ?::int) group by branch_id),
+    u  as (select branch_id, coalesce(sum(used_qty * price), 0) v from kk_closes where date between ? and ? and (?::int = 0 or branch_id = ?::int) group by branch_id),
+    s  as (select branch_id, coalesce(sum((open_qty + in_qty - huy_qty) * price), 0) v from kk_stock where (?::int = 0 or branch_id = ?::int) group by branch_id)
+    select br.name, coalesce(w.v, 0) waste, coalesce(u.v, 0) used, coalesce(s.v, 0) stock
+    from br left join w on w.branch_id = br.id left join u on u.branch_id = br.id left join s on s.branch_id = br.id
+    order by br.id`,
+    b, b, from, today, b, b, from, today, b, b, b, b);
+  return new Map(rows.map(r => [r.name, { waste: r0(r.waste), used: r0(r.used), stock: r0(r.stock) }]));
+}
+
+export async function readTongDirect(q, days, today, { dailyDays = days } = {}) {
+  const d = Math.min(Math.max(Number(days) || 7, 1), 3660);
+  const dd = Math.max(d, Math.min(Math.max(Number(dailyDays) || d, 1), 3660));
+  const dates = Array.from({ length: d }, (_, i) => addDays(today, -(d - 1 - i)));
+  const allDates = dd === d ? dates : Array.from({ length: dd }, (_, i) => addDays(today, -(dd - 1 - i)));
+  const rangeStart = `${dates[0]}T00:00:00+07:00`, dailyStart = `${allDates[0]}T00:00:00+07:00`;
+  const [kpiRows, dailyRows, scRows] = await Promise.all([
+    q(`select coalesce(sum(i.price * i.qty), 0) r_revenue, coalesce(sum((i.price - i.cost) * i.qty), 0) r_profit
+      from orders o join order_items i on i.order_id = o.id
+      where o.status in ('hoan_thanh','da_giao')
+        and ((o.channel <> 'online' and o.created_at >= ?::timestamptz) or (o.channel = 'online' and o.updated_at >= ?::timestamptz))`,
+      rangeStart, rangeStart),
+    q(`select to_char((case o.channel when 'online' then o.updated_at else o.created_at end) at time zone 'Asia/Ho_Chi_Minh', 'YYYY-MM-DD') as day,
+        sum(case when o.channel = 'quay' then o.total else 0 end) quay,
+        sum(case when o.channel = 'online' then o.total else 0 end) online
+      from orders o
+      where o.status in ('hoan_thanh','da_giao')
+        and ((o.channel <> 'online' and o.created_at >= ?::timestamptz) or (o.channel = 'online' and o.updated_at >= ?::timestamptz))
+      group by 1`,
+      dailyStart, dailyStart),
+    q(`select
+        coalesce((select sum(-m.delta * m.unit_cost) from stock_moves m where m.reason = 'huy_hang' and m.created_at >= ?::timestamptz), 0) as wo,
+        coalesce((select sum(stock * cost) from products where active = 1), 0) as stock_v,
+        coalesce((select sum(greatest(total - paid, 0)) from orders where status <> 'da_huy'), 0) as recv_v,
+        coalesce((select sum(greatest(total - paid, 0)) from stock_ins), 0) as pay_v`,
+      rangeStart),
+  ]);
+  const kpi = kpiRows[0] || {}, sc = scRows[0] || {};
+  const byDay = Object.fromEntries(dailyRows.map(r => [r.day, r]));
+  const daily = new Map(dates.map(x => [x, r0(byDay[x]?.quay) + r0(byDay[x]?.online)]));
+  const dailyFull = dd === d ? daily : new Map(allDates.map(x => [x, r0(byDay[x]?.quay) + r0(byDay[x]?.online)]));
+  return {
+    used: r0(r0(kpi.r_revenue) - r0(kpi.r_profit)),
+    waste: r0(sc.wo),
+    stock: r0(sc.stock_v),
+    daily,
+    dailyFull,
+    receivable: r0(sc.recv_v),
+    payable: r0(sc.pay_v),
+  };
+}
+
+export async function fetchKhoDirect({ q, days, branch = 0, today, wantTong = true, dailyDays = days }) {
+  const b = Number(branch) || 0;
+  const wantKk = b !== KHOTONG.id;
+  const needTong = wantTong && (b === 0 || b === KHOTONG.id);
+  const kkP = wantKk ? readKkDirect(q, days, b, today) : Promise.resolve(new Map());
+  const tongP = needTong ? readTongDirect(q, days, today, { dailyDays }) : Promise.resolve(null);
+  const [kkRes, tongRes] = await Promise.allSettled([kkP, tongP]);
+  if (kkRes.status === 'rejected' && kkRes.reason?.code === '42P01') throw kkRes.reason;
+  if (tongRes.status === 'rejected' && tongRes.reason?.code === '42P01') throw tongRes.reason;
+  let v;
+  if (kkRes.status === 'rejected') {
+    v = { ok: false, error: 'Chưa đọc được dữ liệu từ KIỂM KHO CN (' + (kkRes.reason?.message || kkRes.reason) + ')', rows: new Map() };
+  } else {
+    v = { ok: true, rows: kkRes.value };
+  }
+  if (v.ok && needTong) {
+    if (tongRes.status === 'rejected') {
+      v.warn = 'Chưa đọc được dữ liệu từ Kho Tổng (' + (tongRes.reason?.message || tongRes.reason) + ')';
+    } else if (tongRes.value) {
+      v.rows.set(KHOTONG.name, tongRes.value);
+    }
+  }
   return v;
 }
 

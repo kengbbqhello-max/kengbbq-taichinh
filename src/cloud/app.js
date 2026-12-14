@@ -7,7 +7,7 @@
 //   node server.js --demo    → dữ liệu mẫu trong bộ nhớ
 import crypto from 'node:crypto';
 import { AsyncLocalStorage } from 'node:async_hooks';
-import { buildReport, financeSummary, fetchKho, fetchTongCached, fundBalance, fundBalancesByBranch, periodRange, addDays, CATS, KHOTONG, MUA_CATS, CHITIEU_CATS, OP_CATS, METHODS, NAP, KHO } from './report.js';
+import { buildReport, financeSummary, fetchKho, fetchKhoDirect, fetchTongCached, fundBalance, fundBalancesByBranch, periodRange, addDays, CATS, KHOTONG, MUA_CATS, CHITIEU_CATS, OP_CATS, METHODS, NAP, KHO } from './report.js';
 import { verifySsoWeb, ssoFail } from './sso.js';
 import { edgeCacheJson } from './pg.js';
 
@@ -26,7 +26,7 @@ const USERNAME = /^[a-z0-9._-]{3,30}$/;
 export const ROLES = ['quanly', 'leader', 'ketoan']; // ketoan = Kế Toán: không gắn chi nhánh, TỔNG phân chi nhánh được xem và nhập (bảng grants)
 const BACK_DAYS = 62; // chỉ cho nhập lùi tối đa ~2 tháng, tránh sửa số của kỳ đã chốt từ lâu
 
-export function createApp({ demo = false, syncSecret = '', khoUrl = 'https://kengbbq-kiemkho.pages.dev', khoTongUrl = 'https://kengbbq-tongkho.pages.dev', fetchFn } = {}) {
+export function createApp({ demo = false, syncSecret = '', khoUrl = 'https://kengbbq-kiemkho.pages.dev', khoTongUrl = 'https://kengbbq-tongkho.pages.dev', fetchFn, directPg = false } = {}) {
   const als = new AsyncLocalStorage(), cur = () => als.getStore().db;
   const q = (sql, ...a) => cur().all(sql, ...a), q1 = (sql, ...a) => cur().get(sql, ...a);
   const ID_TABLES = new Set(['tc_users', 'tc_revenue', 'tc_expenses', 'tc_fund', 'tc_opening_log']);
@@ -66,7 +66,17 @@ export function createApp({ demo = false, syncSecret = '', khoUrl = 'https://ken
   const inList = ids => ids.length ? ids.join(',') : '0';
   const okDate = async (v, branch = 0) => { const d = date(v), t = todayStr();
     const st = branch && (await q1('select start_date s from tc_opening where branch_id = ?', branch))?.s; if (st && d < st) throw bad(`Chi nhánh bắt đầu ghi sổ từ ${st}, không nhập ngày trước đó (đã nằm trong số dư đầu kỳ)`); if (d > t) throw bad('Không nhập được ngày trong tương lai'); if (d < addDays(t, -BACK_DAYS)) throw bad(`Chỉ nhập lùi tối đa ${BACK_DAYS} ngày`); return d; };
-  const kho = (days, opts = {}) => { const st = als.getStore(); return fetchKho(khoUrl, syncSecret, days, fetchFn, khoTongUrl, { request: st?.request, waitUntil: st?.waitUntil, ...opts }); };
+  const kho = async (days, opts = {}) => {
+    const st = als.getStore();
+    if (directPg && !fetchFn) {
+      try {
+        return await fetchKhoDirect({ q, days, branch: opts.branch || 0, today: opts.today || todayStr(), wantTong: !!khoTongUrl, dailyDays: opts.dailyDays || days });
+      } catch (e) {
+        if (e?.code !== '42P01') throw e;
+      }
+    }
+    return fetchKho(khoUrl, syncSecret, days, fetchFn, khoTongUrl, { request: st?.request, waitUntil: st?.waitUntil, ...opts });
+  };
   const nameOf = async id => (await q1('select name from tc_branches where id = ?', id))?.name || '';
 
   // ---------- API ----------
@@ -103,11 +113,24 @@ export function createApp({ demo = false, syncSecret = '', khoUrl = 'https://ken
     const branch = ids.length === 1 ? ids[0] : 0;
     const needCum = ids.includes(KHOTONG.id) && cumDays !== p.days;
     const st = als.getStore();
-    const [khoNow, tongCum] = await Promise.all([
-      kho(p.days, { branch }),
-      needCum && khoTongUrl ? fetchTongCached(khoTongUrl, syncSecret, cumDays, fetchFn, { request: st?.request, waitUntil: st?.waitUntil }).catch(() => null) : null,
-    ]);
-    const khoCum = ids.includes(KHOTONG.id) ? (needCum ? tongCum?.daily : khoNow.rows.get(KHOTONG.name)?.daily) || null : null; // doanh thu Kho từ ngày bắt đầu ghi sổ đến nay, để cộng vào tiền ngân hàng
+    let khoNow, khoCum = null;
+    if (directPg && !fetchFn) {
+      try {
+        khoNow = await fetchKhoDirect({ q, days: p.days, branch, today: t, wantTong: !!khoTongUrl, dailyDays: needCum ? cumDays : p.days });
+        const tongRow = khoNow.rows.get(KHOTONG.name);
+        khoCum = ids.includes(KHOTONG.id) ? (tongRow?.dailyFull || tongRow?.daily || null) : null;
+      } catch (e) {
+        if (e?.code !== '42P01') throw e;
+      }
+    }
+    if (!khoNow) {
+      let tongCum;
+      [khoNow, tongCum] = await Promise.all([
+        fetchKho(khoUrl, syncSecret, p.days, fetchFn, khoTongUrl, { request: st?.request, waitUntil: st?.waitUntil, branch }),
+        needCum && khoTongUrl ? fetchTongCached(khoTongUrl, syncSecret, cumDays, fetchFn, { request: st?.request, waitUntil: st?.waitUntil }).catch(() => null) : null,
+      ]);
+      khoCum = ids.includes(KHOTONG.id) ? (needCum ? tongCum?.daily : khoNow.rows.get(KHOTONG.name)?.daily) || null : null; // doanh thu Kho từ ngày bắt đầu ghi sổ đến nay, để cộng vào tiền ngân hàng
+    }
     return { ...await buildReport({ q, branches, ids, from: p.from, to: p.to, today: t, kho: khoNow, khoCum }), period: query.period || '7', today: t };
   });
 
@@ -295,20 +318,45 @@ export function createApp({ demo = false, syncSecret = '', khoUrl = 'https://ken
         if (P === '/sso' && M === 'GET') { // đăng nhập một lần từ KẺNG BBQ TỔNG; không có tên tài khoản trong mã thì vào bằng tài khoản quản lý chuỗi
           try {
             const p = await verifySsoWeb(url.searchParams.get('code'), syncSecret, 'taichinh');
-            const u = p.a ? await q1('select * from tc_users where username = ? and active = 1', p.a) : await q1("select * from tc_users where branch_id is null and role = 'quanly' and active = 1 order by (username = 'admin') desc, id limit 1");
+            const token = crypto.randomBytes(24).toString('hex'), createdAt = now().toISOString();
+            const wantsHtml = (request.headers.get('accept') || '').includes('text/html') && typeof assets === 'function';
+            const uSql = p.a
+              ? "with u as (select * from tc_users where username = ? and active = 1 limit 1), ins as (insert into tc_sessions (token, user_id, created_at) select ?, u.id, ? from u returning user_id) select u.* from u join ins on ins.user_id = u.id"
+              : "with u as (select * from tc_users where branch_id is null and role = 'quanly' and active = 1 order by (username = 'admin') desc, id limit 1), ins as (insert into tc_sessions (token, user_id, created_at) select ?, u.id, ? from u returning user_id) select u.* from u join ins on ins.user_id = u.id";
+            const uArgs = p.a ? [p.a, token, createdAt] : [token, createdAt];
+            const [u, assetRes, allBr] = wantsHtml
+              ? await Promise.all([
+                  q1(uSql, ...uArgs),
+                  Promise.resolve().then(() => assets(new Request(new URL('/', request.url)))).catch(() => null),
+                  activeBranches(),
+                ])
+              : [await q1(uSql, ...uArgs), null, null];
             if (!u) throw Object.assign(new Error('Trang này chưa có tài khoản quản lý chuỗi'), { status: 403 });
-            const token = crypto.randomBytes(24).toString('hex'); await run('insert into tc_sessions values (?, ?, ?)', token, u.id, now().toISOString());
-            return new Response(null, { status: 302, headers: { Location: '/', 'Set-Cookie': `sid_tc=${token}; HttpOnly; SameSite=Lax; Path=/; Max-Age=2592000${secure}`, 'Cache-Control': 'no-store' } });
+            const cookie = `sid_tc=${token}; HttpOnly; SameSite=Lax; Path=/; Max-Age=2592000${secure}`;
+            if (wantsHtml && assetRes?.ok && (assetRes.headers.get('content-type') || '').includes('text/html')) {
+              const html = await assetRes.text();
+              if (html.includes('</head>')) {
+                let branches;
+                if (u.branch_id) branches = allBr.filter(b => b.id === u.branch_id);
+                else if (isAcc(u)) { const g = await grantedIds(u); branches = allBr.filter(b => g.includes(b.id)); }
+                else branches = allBr;
+                const mePayload = { user: pub(u), chain: isChain(u), acc: isAcc(u), kho_id: KHOTONG.id, leader: u.role === 'leader', demo, cats: CATS, chitieu: CHITIEU_CATS, nap: NAP, mua: MUA_CATS, op: OP_CATS, methods: METHODS, branches, _ssoAt: Date.now() };
+                const safeJson = v => JSON.stringify(v).replace(/[<>&\u2028\u2029]/g, c => '\\u' + c.charCodeAt(0).toString(16).padStart(4, '0'));
+                const boot = `<script>history.replaceState(null,"","/");try{sessionStorage.setItem("me:v1",JSON.stringify(${safeJson(mePayload)}));}catch{}</script>`;
+                return new Response(html.replace('</head>', boot + '</head>'), { status: 200, headers: { 'Content-Type': 'text/html; charset=utf-8', 'Set-Cookie': cookie, 'Cache-Control': 'no-store', 'Referrer-Policy': 'no-referrer' } });
+              }
+            }
+            return new Response(null, { status: 302, headers: { Location: '/', 'Set-Cookie': cookie, 'Cache-Control': 'no-store' } });
           } catch (e) { return new Response(ssoFail(e.status ? e.message : 'Lỗi máy chủ'), { status: e.status || 500, headers: { 'Content-Type': 'text/html; charset=utf-8', 'Cache-Control': 'no-store' } }); }
         }
         if (P === '/internal/sync' && M === 'POST') { secretOk(request); return json(200, await sync(await readBody(request))); }
         if (P === '/internal/summary' && M === 'GET') { // Dashboard Tổng đọc số liệu tổng hợp (chỉ đọc)
           secretOk(request);
           const days = Math.min(Math.max(Number(url.searchParams.get('days')) || 7, 1), 90), branch = Number(url.searchParams.get('branch')) || 0, fresh = url.searchParams.get('fresh') === '1';
-          const out = await edgeCacheJson(request, waitUntil, `tc:sum:${days}:${branch}`, 30, async () => {
+          const out = await edgeCacheJson(request, waitUntil, `tc:sum:${days}:${branch}`, 300, async () => {
             const [branches, khoData] = await Promise.all([activeBranches(), kho(days, { fresh, branch })]);
             return await financeSummary({ q, branches, today: todayStr(), days, branch, kho: khoData });
-          }, { bypass: fresh });
+          }, { bypass: fresh, swrSec: 30 });
           return json(200, out);
         }
         if (!P.startsWith('/api/')) return assets ? assets(request) : new Response('Không tìm thấy', { status: 404 });

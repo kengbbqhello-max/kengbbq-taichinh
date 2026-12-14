@@ -22,3 +22,11 @@ svg.bars{width:100%;height:auto;min-width:420px}
 .tabs{margin-bottom:14px;max-width:100%;overflow-x:auto}
 @media (max-width:700px){.page-head > .row{flex:1 1 100% !important;width:100%}.page-head > .row > *{flex:1 1 0}}
 .quick{display:flex;gap:10px;flex-wrap:wrap;margin-bottom:14px}.quick button{flex:1 1 170px;padding:14px 16px;font-size:1rem}
+.report-tbl td:first-child{white-space:normal;min-width:140px;max-width:240px}
+@media (max-width:700px){
+  .report-tbl table{font-size:.84rem}
+  .report-tbl th,.report-tbl td{padding:8px 6px}
+  .report-tbl td:first-child{min-width:118px;max-width:155px;word-break:break-word;position:sticky;left:0;background:var(--card);z-index:1}
+  .report-tbl tr.sum td:first-child{background:var(--fill)}
+  .report-tbl tr.sub td:first-child{padding-left:14px}
+}

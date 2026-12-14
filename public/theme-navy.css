@@ -49,3 +49,4 @@ a{color:#173f73}
 td .icon-btn { width: 36px; height: 36px; border-radius: 10px; color: #b4372b; background: #fdf1ef; border: 1px solid rgba(180,55,43,.35); box-shadow: none; }
 td .icon-btn:hover { background: #fbe6e3; border-color: rgba(180,55,43,.6); }
 td .icon-btn .i { width: 20px; height: 20px; }
+@media (max-width: 900px), (prefers-reduced-motion: reduce) { body { background-attachment: scroll; } }
