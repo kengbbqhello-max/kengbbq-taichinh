@@ -340,9 +340,9 @@ export function createApp({ demo = false, syncSecret = '', khoUrl = 'https://ken
                 if (u.branch_id) branches = allBr.filter(b => b.id === u.branch_id);
                 else if (isAcc(u)) { const g = await grantedIds(u); branches = allBr.filter(b => g.includes(b.id)); }
                 else branches = allBr;
-                const mePayload = { user: pub(u), chain: isChain(u), acc: isAcc(u), kho_id: KHOTONG.id, leader: u.role === 'leader', demo, cats: CATS, chitieu: CHITIEU_CATS, nap: NAP, mua: MUA_CATS, op: OP_CATS, methods: METHODS, branches, _ssoAt: Date.now() };
+                const mePayload = { user: pub(u), chain: isChain(u), acc: isAcc(u), kho_id: KHOTONG.id, leader: u.role === 'leader', demo, cats: CATS, chitieu: CHITIEU_CATS, nap: NAP, mua: MUA_CATS, op: OP_CATS, methods: METHODS, branches };
                 const safeJson = v => JSON.stringify(v).replace(/[<>&\u2028\u2029]/g, c => '\\u' + c.charCodeAt(0).toString(16).padStart(4, '0'));
-                const boot = `<script>history.replaceState(null,"","/");try{sessionStorage.setItem("me:v1",JSON.stringify(${safeJson(mePayload)}));}catch{}</script>`;
+                const boot = `<script>history.replaceState(null,"","/");try{sessionStorage.setItem("me:v1",JSON.stringify(Object.assign(${safeJson(mePayload)},{_ssoAt:Date.now()})));}catch{}</script>`;
                 return new Response(html.replace('</head>', boot + '</head>'), { status: 200, headers: { 'Content-Type': 'text/html; charset=utf-8', 'Set-Cookie': cookie, 'Cache-Control': 'no-store', 'Referrer-Policy': 'no-referrer' } });
               }
             }
