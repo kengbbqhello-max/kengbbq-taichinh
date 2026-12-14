@@ -67,10 +67,6 @@ pages_build_output_dir = "dist"
 compatibility_date = "2026-04-01"
 compatibility_flags = ["nodejs_compat"]
 
-[observability.logs]
-enabled = true
-invocation_logs = false
-
 # Cho code chạy gần database (Supabase Tokyo), đỡ mỗi truy vấn một vòng xa
 [placement]
 mode = "smart"
