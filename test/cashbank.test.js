@@ -131,12 +131,12 @@ test('Phân quyền chặt (RBAC): Quản lý chi nhánh & Leader bị chặn 40
       assert.equal((await actor('POST', '/api/cashbank/reconcile-balance', { branch_id: 1, date: today(), channel: 'tienmat', actual_balance: 0, reason: 'x' })).status, 403);
     }
 
-    // Admin tạo 1 phiếu ở Q3 (branch 2) — ngoài phạm vi kt1
-    const q3Entry = await admin('POST', '/api/cashbank', { branch_id: 2, date: today(), kind: 'nap', channel: 'tienmat', amount: 500000, note: 'Quỹ Q3' });
+    // Admin tạo 1 phiếu chuyển quỹ ở Q3 (branch 2) — ngoài phạm vi kt1
+    const q3Entry = await admin('POST', '/api/cashbank', { branch_id: 2, date: today(), kind: 'tm_sang_ck', amount: 500000, note: 'Quỹ Q3' });
     assert.equal(q3Entry.status, 200);
 
     // Kế Toán kt1 KHÔNG được tạo/sửa/đối chiếu/xóa ở Q3 (branch 2)
-    assert.equal((await kt1('POST', '/api/cashbank', { branch_id: 2, date: today(), kind: 'nap', channel: 'tienmat', amount: 100000 })).status, 403);
+    assert.equal((await kt1('POST', '/api/cashbank', { branch_id: 2, date: today(), kind: 'tm_sang_ck', amount: 100000 })).status, 403);
     assert.equal((await kt1('POST', `/api/cashbank/${q3Entry.data.id}/reconcile`, { status: 'khop', note: '' })).status, 403);
     assert.equal((await kt1('POST', `/api/cashbank/${q3Entry.data.id}/adjust`, { amount: 200000, reason: 'sửa lậu' })).status, 403);
     assert.equal((await kt1('POST', `/api/cashbank/${q3Entry.data.id}/delete`, {})).status, 403);
@@ -154,63 +154,69 @@ test('Phân quyền chặt (RBAC): Quản lý chi nhánh & Leader bị chặn 40
     assert.equal(cbKho1.summary.main_bank, 4200000); // bảng chính không đổi
     assert.equal(cbKho1.summary.adj_bank, 3000000);  // 4.2tr - 1.2tr
     assert.equal(cbKho1.summary.adj_cash, 1200000);  // 0 + 1.2tr
+    assert.equal(cbKho1.summary.period_swap_total, 1200000);
   } finally { s.close(); }
 });
 
-test('Mode A & Mode B: Chuyển TM->CK, Đối chiếu số dư khớp/lệch, Đối chiếu phiếu, Điều chỉnh có lý do bắt buộc & Xóa có Audit Log', async () => {
+test('Chặn Nạp/Rút đơn lẻ (400), chỉ nhận Chuyển TM↔CK & Điều chỉnh số dư + lọc kind=chuyen + main_out_fund', async () => {
   const s = await boot();
   try {
     const admin = await s.as('admin', 1);
+    const ql1 = await s.as('ql1');
+    const lead1 = await s.as('lead1');
 
-    // 1. Nạp tiền mặt 2.000.000 + Chuyển TM -> CK 500.000
-    const rNap = await admin('POST', '/api/cashbank', { branch_id: 1, date: today(), kind: 'nap', channel: 'tienmat', amount: 2000000, note: 'Chủ nộp quỹ' });
-    assert.equal(rNap.status, 200);
+    // Nạp quỹ TK chi tiêu và chi 1 khoản để kiểm tra main_out_fund trong kỳ
+    assert.equal((await admin('POST', '/api/fund/nap', { branch_id: 1, date: today(), amount: 1000000 })).status, 200);
+    assert.equal((await lead1('POST', '/api/expenses', { date: today(), cat: 'Rau Củ Quả', amount: 250000 })).status, 200);
+    assert.equal((await ql1('POST', '/api/revenue', { date: today(), cash: 2000000, transfer: 0 })).status, 200);
+
+    // 1. Chặn Nạp / Rút đơn lẻ (trả 400)
+    assert.equal((await admin('POST', '/api/cashbank', { branch_id: 1, date: today(), kind: 'nap', channel: 'tienmat', amount: 500000 })).status, 400);
+    assert.equal((await admin('POST', '/api/cashbank', { branch_id: 1, date: today(), kind: 'rut', channel: 'chuyenkhoan', amount: 500000 })).status, 400);
+
+    // 2. Chuyển TM -> CK 500.000
     const rSw = await admin('POST', '/api/cashbank', { branch_id: 1, date: today(), kind: 'tm_sang_ck', amount: 500000, note: 'Nộp NH' });
     assert.equal(rSw.status, 200);
 
     let d = (await admin('GET', '/api/cashbank')).data;
+    assert.equal(d.summary.main_cash, 2000000);
+    assert.equal(d.summary.main_out_fund, 250000);
     assert.equal(d.summary.adj_cash, 1500000);
-    assert.equal(d.summary.adj_bank, 500000);
-    assert.equal(d.summary.cnt_chua, 3);
+    assert.equal(d.summary.period_swap_total, 500000);
+    assert.equal(d.rows.length, 2);
 
-    // 2. Mode B: Đối chiếu phiếu chua -> khop -> lech
-    assert.equal((await admin('POST', `/api/cashbank/${rNap.data.id}/reconcile`, { status: 'khop', note: 'Khớp biên lai' })).status, 200);
-    assert.equal((await admin('POST', `/api/cashbank/${rSw.data.id}/reconcile`, { status: 'lech', note: 'Thiếu chứng từ' })).status, 200);
-    d = (await admin('GET', '/api/cashbank')).data;
-    assert.equal(d.summary.cnt_khop, 1);
-    assert.equal(d.summary.cnt_lech, 1);
-    assert.equal(d.summary.cnt_chua, 1);
+    // Lọc kind=chuyen trả đúng 2 dòng chuyển quỹ; kind=dieuchinh trả 0 dòng
+    assert.equal((await admin('GET', '/api/cashbank?kind=chuyen')).data.rows.length, 2);
+    assert.equal((await admin('GET', '/api/cashbank?kind=dieuchinh')).data.rows.length, 0);
 
-    // 3. Mode B: Điều chỉnh phiếu thiếu lý do -> 400; có lý do -> 200 & lưu log trước/sau
-    assert.equal((await admin('POST', `/api/cashbank/${rNap.data.id}/adjust`, { amount: 2500000, reason: '' })).status, 400);
-    assert.equal((await admin('POST', `/api/cashbank/${rNap.data.id}/adjust`, { amount: 2500000, note: 'Chủ nộp quỹ (đã sửa)', reason: 'Gõ thiếu 500k' })).status, 200);
+    // 3. Sửa phiếu thiếu lý do -> 400; có lý do -> 200 & lưu log trước/sau
+    assert.equal((await admin('POST', `/api/cashbank/${rSw.data.id}/adjust`, { amount: 600000, reason: '' })).status, 400);
+    assert.equal((await admin('POST', `/api/cashbank/${rSw.data.id}/adjust`, { amount: 600000, note: 'Nộp NH (đã sửa)', reason: 'Gõ thiếu 100k' })).status, 200);
     d = (await admin('GET', '/api/cashbank')).data;
-    assert.equal(d.summary.adj_cash, 2000000); // 2.5tr - 500k
-    const editLog = d.log.find(x => x.action === 'edit' && x.entry_id === rNap.data.id);
+    assert.equal(d.summary.adj_cash, 1400000); // 2tr - 600k
+    const editLog = d.log.find(x => x.action === 'edit' && x.entry_id === rSw.data.id);
     assert.ok(editLog);
-    assert.equal(editLog.old_amount, 2000000);
-    assert.equal(editLog.new_amount, 2500000);
-    assert.equal(editLog.diff, 500000);
-    assert.equal(editLog.reason, 'Gõ thiếu 500k');
+    assert.equal(editLog.old_amount, 500000);
+    assert.equal(editLog.new_amount, 600000);
+    assert.equal(editLog.reason, 'Gõ thiếu 100k');
 
-    // 4. Mode A: Đối chiếu số dư lệch thiếu lý do -> 400; khớp (diff = 0) không tạo phiếu mới nhưng ghi log; lệch có lý do -> tạo phiếu dieuchinh
-    assert.equal((await admin('POST', '/api/cashbank/reconcile-balance', { branch_id: 1, date: today(), channel: 'tienmat', actual_balance: 1900000, reason: '' })).status, 400);
-    const rMatch = await admin('POST', '/api/cashbank/reconcile-balance', { branch_id: 1, date: today(), channel: 'tienmat', actual_balance: 2000000, reason: '' });
+    // 4. Điều chỉnh số dư thực tế: thiếu lý do -> 400; khớp (diff = 0) -> 200; lệch có lý do -> tạo phiếu dieuchinh
+    assert.equal((await admin('POST', '/api/cashbank/reconcile-balance', { branch_id: 1, date: today(), channel: 'tienmat', actual_balance: 1300000, reason: '' })).status, 400);
+    const rMatch = await admin('POST', '/api/cashbank/reconcile-balance', { branch_id: 1, date: today(), channel: 'tienmat', actual_balance: 1400000, reason: '' });
     assert.equal(rMatch.status, 200);
     assert.equal(rMatch.data.diff, 0);
     assert.equal(rMatch.data.entry_id, null);
 
-    const rDiff = await admin('POST', '/api/cashbank/reconcile-balance', { branch_id: 1, date: today(), channel: 'tienmat', actual_balance: 1850000, reason: 'Kiểm két thiếu 150k' });
+    const rDiff = await admin('POST', '/api/cashbank/reconcile-balance', { branch_id: 1, date: today(), channel: 'tienmat', actual_balance: 1250000, reason: 'Kiểm két thiếu 150k' });
     assert.equal(rDiff.status, 200);
     assert.equal(rDiff.data.diff, -150000);
     assert.ok(rDiff.data.entry_id);
-    d = (await admin('GET', '/api/cashbank')).data;
-    assert.equal(d.summary.adj_cash, 1850000);
+    assert.equal((await admin('GET', '/api/cashbank?kind=dieuchinh')).data.rows.length, 1);
 
-    // 5. Xóa phiếu: cập nhật lại số dư & lưu snapshot delete trong log
+    // 5. Xóa phiếu điều chỉnh: cập nhật lại số dư & lưu snapshot delete trong log
     assert.equal((await admin('POST', `/api/cashbank/${rDiff.data.entry_id}/delete`, { reason: 'Tìm thấy 150k' })).status, 200);
     d = (await admin('GET', '/api/cashbank')).data;
-    assert.equal(d.summary.adj_cash, 2000000);
+    assert.equal(d.summary.adj_cash, 1400000);
     const delLog = d.log.find(x => x.action === 'delete' && x.entry_id === rDiff.data.entry_id);
     assert.ok(delLog);
     assert.equal(delLog.old_amount, -150000);

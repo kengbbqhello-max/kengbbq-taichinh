@@ -36,9 +36,13 @@ td .icon-btn.act-edit:hover{background:#cfe2f8;border-color:rgba(31,78,140,.6)}
 .cb-head{display:flex;justify-content:space-between;align-items:center;gap:10px;margin-bottom:8px}
 .cb-head h2{margin:0}
 .cb-bar{display:flex;justify-content:space-between;align-items:center;gap:12px;flex-wrap:wrap;margin-bottom:14px}
+.cb-dates{display:flex;gap:12px;align-items:center;flex-wrap:wrap;margin:-6px 0 14px}
+.cb-dates label{display:flex;align-items:center;gap:8px;margin:0}
+.cb-dates input{width:auto}
 .cb-rep-tbl th.num{white-space:normal;line-height:1.25}
 .cb-rep-tbl th,.cb-rep-tbl td{padding:11px 8px}
 @media (max-width:820px){.cb-pair{grid-template-columns:minmax(0,1fr)}}
+@media (max-width:700px){.cb-actions{gap:8px}.cb-actions select{flex:1 1 100% !important}}
 @media (max-width:700px){.page-head > .row{flex:1 1 100% !important;width:100%}.page-head > .row > *{flex:1 1 0}}
 .quick{display:flex;gap:10px;flex-wrap:wrap;margin-bottom:14px}.quick button{flex:1 1 170px;padding:14px 16px;font-size:1rem}
 .report-tbl td:first-child{white-space:normal;min-width:140px;max-width:240px}

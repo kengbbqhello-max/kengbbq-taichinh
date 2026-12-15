@@ -178,13 +178,25 @@ async function chiPhi(el, signal) {
 }
 
 // ================= TIỀN MẶT & CHUYỂN KHOẢN (chỉ TỔNG & Kế Toán) =================
-const cbFl = { from: '', to: '', channel: '', kind: '', sub: 'tx' };
+const CB_PERIODS = { 7: '7 ngày gần nhất', 30: '30 ngày gần nhất', 90: '90 ngày gần nhất', thang: 'Tháng này', custom: 'Tùy chọn ngày' };
+const cbFl = { period: localStorage.getItem('tc-cb-period') || '30', from: '', to: '', channel: '', kind: '', sub: 'tx' };
+if (!CB_PERIODS[cbFl.period]) cbFl.period = '30';
 const CB_CH = { tienmat: 'TM', chuyenkhoan: 'CK' };
 const CB_CH_FULL = { tienmat: 'Tiền mặt', chuyenkhoan: 'Chuyển khoản' };
-const CB_KIND = { nap: 'Nạp', rut: 'Rút', dieuchinh: 'Điều chỉnh' };
+const CB_KIND = { nap: 'Chuyển vào', rut: 'Chuyển ra', dieuchinh: 'Điều chỉnh' };
 const CB_ACT = { edit: 'Sửa phiếu', delete: 'Xóa phiếu', reconcile_bal: 'Điều chỉnh số dư' };
 const splitPct = (a, b) => { const pA = Math.max(0, a || 0), pB = Math.max(0, b || 0), t = pA + pB; return t ? Math.round(pA / t * 100) : 50; };
 const diffTag = n => n ? ` <small class="${n > 0 ? 'plus' : 'minus'}">(${svnd(n)})</small>` : '';
+function cbRange() {
+  const t = today();
+  if (cbFl.period === 'custom') {
+    if (!cbFl.from) cbFl.from = addDays(t, -29);
+    if (!cbFl.to) cbFl.to = t;
+    return { from: cbFl.from, to: cbFl.to };
+  }
+  const from = cbFl.period === 'thang' ? t.slice(0, 8) + '01' : addDays(t, -((Number(cbFl.period) || 30) - 1));
+  return { from, to: t };
+}
 
 function cbLogHtml(log) {
   const list = log.filter(l => l.action !== 'reconcile_row');
@@ -198,20 +210,17 @@ function cbLogHtml(log) {
     <tbody>${list.map(l => `<tr><td>${dmyFull(l.at.slice(0, 10))} ${hm(l.at)}</td>${multi() ? `<td>${esc(l.branch || '')}</td>` : ''}<td><b>${esc(CB_ACT[l.action] || l.action)}</b></td><td>${detail(l)}</td><td>${esc(l.reason || '')}${l.by_name ? `<div class="muted" style="font-size:.78rem">${esc(l.by_name)}</div>` : ''}</td></tr>`).join('')}</tbody></table></div>`;
 }
 
-function openCbAdd(done) {
-  const d = modal(`<h2>Nạp / Rút</h2><form id="f"><div class="form-grid">
+function openCbSwap(done) {
+  const d = modal(`<h2>Chuyển TM ↔ CK</h2><form id="f"><div class="form-grid">
     ${pickSel()}${dateInput('d')}
-    <p><label for="k">Thao tác</label><select id="k"><option value="nap">Nạp (+)</option><option value="rut">Rút (−)</option><option value="tm_sang_ck">Chuyển TM → CK</option><option value="ck_sang_tm">Chuyển CK → TM</option></select></p>
-    <p id="chp"><label for="ch">Hình thức</label><select id="ch"><option value="tienmat">Tiền mặt</option><option value="chuyenkhoan">Chuyển khoản</option></select></p>
+    <p><label for="k">Chiều chuyển</label><select id="k"><option value="tm_sang_ck">Chuyển TM → CK</option><option value="ck_sang_tm">Chuyển CK → TM</option></select></p>
     ${mny('a', 'Số tiền (₫)')}
     <p><label for="n">Ghi chú</label><input id="n" maxlength="300"></p>
     </div><div class="row" style="margin-top:16px"><button type="button" data-close>Hủy</button><button class="primary">Lưu</button></div></form>`, 'dlg-sm');
   const f = $('#f', d); bindMoney(f);
-  const syncCh = () => { $('#chp', f).hidden = ['tm_sang_ck', 'ck_sang_tm'].includes($('#k', f).value); };
-  $('#k', f).onchange = syncCh; syncCh();
   f.onsubmit = safe(async e => {
     e.preventDefault();
-    await post('/api/cashbank', { branch_id: Number($('#b', f)?.value || me.branches[0]?.id), date: $('#d', f).value, kind: $('#k', f).value, channel: $('#ch', f).value, amount: mv($('#a', f)), note: $('#n', f).value });
+    await post('/api/cashbank', { branch_id: Number($('#b', f)?.value || me.branches[0]?.id), date: $('#d', f).value, kind: $('#k', f).value, amount: mv($('#a', f)), note: $('#n', f).value });
     clearReportMem(); d.close(); toast('Đã lưu'); done();
   });
 }
@@ -255,7 +264,7 @@ function openCbAdjustRow(row, done) {
   const d = modal(`<h2>Sửa phiếu #${row.id}</h2><form id="f"><div class="form-grid">
     ${dateInput('d', row.date)}
     <p><label for="ch">Hình thức</label><select id="ch"><option value="tienmat" ${row.channel === 'tienmat' ? 'selected' : ''}>Tiền mặt</option><option value="chuyenkhoan" ${row.channel === 'chuyenkhoan' ? 'selected' : ''}>Chuyển khoản</option></select></p>
-    <p><label for="k">Loại</label><select id="k">${isAdj ? '<option value="dieuchinh" selected>Điều chỉnh</option>' : `<option value="nap" ${row.kind === 'nap' ? 'selected' : ''}>Nạp (+)</option><option value="rut" ${row.kind === 'rut' ? 'selected' : ''}>Rút (−)</option>`}</select></p>
+    <p><label for="k">Loại</label><select id="k">${isAdj ? '<option value="dieuchinh" selected>Điều chỉnh</option>' : `<option value="nap" ${row.kind === 'nap' ? 'selected' : ''}>Chuyển vào (+)</option><option value="rut" ${row.kind === 'rut' ? 'selected' : ''}>Chuyển ra (−)</option>`}</select></p>
     ${isAdj ? smny('a', 'Số tiền (₫)') : mny('a', 'Số tiền (₫)')}
     <p><label for="n">Ghi chú</label><input id="n" maxlength="300" value="${esc(row.note || '')}"></p>
     <p><label for="r">Lý do sửa</label><input id="r" maxlength="300" required></p>
@@ -270,16 +279,18 @@ function openCbAdjustRow(row, done) {
 }
 
 async function tienMatCk(el, signal) {
-  if (!cbFl.from) { cbFl.from = addDays(today(), -29); cbFl.to = today(); }
-  const qs = new URLSearchParams({ from: cbFl.from, to: cbFl.to });
+  const rng = cbRange();
+  const qs = new URLSearchParams({ from: rng.from, to: rng.to });
   if (cbFl.channel) qs.set('channel', cbFl.channel);
   if (cbFl.kind) qs.set('kind', cbFl.kind);
   const d = await api('/api/cashbank?' + qs.toString(), { signal }), s = d.summary;
   const pM = splitPct(s.main_cash, s.main_bank), pS = splitPct(s.adj_cash, s.adj_bank);
-  const napTot = (s.period_nap_cash || 0) + (s.period_nap_bank || 0), rutTot = (s.period_rut_cash || 0) + (s.period_rut_bank || 0), adjTot = (s.period_adj_cash || 0) + (s.period_adj_bank || 0);
+  const swapTot = s.period_swap_total ?? ((s.period_nap_cash || 0) + (s.period_nap_bank || 0)), adjTot = (s.period_adj_cash || 0) + (s.period_adj_bank || 0);
   const logList = d.log.filter(l => l.action !== 'reconcile_row');
   const kindCls = k => k === 'nap' ? 'ok' : k === 'rut' ? 'bad' : 'warn';
-  el.innerHTML = `<div class="page-head"><div><h1>Tiền mặt & Chuyển khoản</h1></div><div class="row" style="flex:0 0 auto"><button id="btnAdjBal">Điều chỉnh số dư</button><button class="primary" id="btnAddCb">${ic('plus')} Nạp / Rút</button></div></div>
+  const cbPerSel = `<select id="cbPer" aria-label="Kỳ lọc">${Object.entries(CB_PERIODS).map(([k, l]) => `<option value="${k}" ${k === cbFl.period ? 'selected' : ''}>${l}</option>`).join('')}</select>`;
+  el.innerHTML = `<div class="page-head"><div><h1>Tiền mặt & Chuyển khoản</h1><div class="upd">${dmyFull(d.from)} đến ${dmyFull(d.to)}</div></div><div class="row cb-actions" style="flex:0 0 auto">${cbPerSel}<button id="btnAdjBal">Điều chỉnh số dư</button><button class="primary" id="btnSwapCb">${ic('arrow')} Chuyển TM ↔ CK</button></div></div>
+    ${cbFl.period === 'custom' ? `<div class="cb-dates"><label>Từ <input id="ff" type="date" value="${d.from}" max="${today()}"></label><label>Đến <input id="ft" type="date" value="${d.to}" max="${today()}"></label></div>` : ''}
     ${d.kho_warn ? `<div class="notice bad">${ic('alert')} ${esc(d.kho_warn)}</div>` : ''}
     <div class="cb-pair">
       <div class="card">
@@ -290,6 +301,7 @@ async function tienMatCk(el, signal) {
           <li><div><b>Chuyển khoản</b></div><b>${v(s.main_bank)}</b></li>
           <li><div class="muted">Thu (TM / CK)</div><span>${vnd(s.main_rev_cash)} / ${vnd(s.main_rev_bank)}</span></li>
           <li><div class="muted">Chi (TM / CK)</div><span>${vnd(s.main_out_cash)} / ${vnd(s.main_out_bank)}</span></li>
+          <li><div class="muted">Chi từ TK chi tiêu</div><span>${vnd(s.main_out_fund)}</span></li>
           <li class="sum"><div><b>Tổng cộng</b></div><b>${v(s.main_total)}</b></li>
         </ul>
       </div>
@@ -299,7 +311,7 @@ async function tienMatCk(el, signal) {
         <ul class="list">
           <li><div><b>Tiền mặt</b></div><b>${v(s.adj_cash)}${diffTag(s.cb_delta_cash)}</b></li>
           <li><div><b>Chuyển khoản</b></div><b>${v(s.adj_bank)}${diffTag(s.cb_delta_bank)}</b></li>
-          <li><div class="muted">Nạp / Rút</div><span>+${vnd(napTot)} / −${vnd(rutTot)}</span></li>
+          <li><div class="muted">Chuyển TM ↔ CK</div><span>${vnd(swapTot)}</span></li>
           <li><div class="muted">Điều chỉnh</div><span>${svnd(adjTot)}</span></li>
           <li class="sum"><div><b>Tổng cộng</b></div><b>${v(s.adj_total)}${diffTag(s.cb_delta_total)}</b></li>
         </ul>
@@ -308,9 +320,9 @@ async function tienMatCk(el, signal) {
     <div class="card">
       <div class="cb-bar">
         <div class="tabs" style="margin:0"><button data-sub="tx" class="${cbFl.sub === 'tx' ? 'on' : ''}">Phiếu (${d.rows.length})</button><button data-sub="log" class="${cbFl.sub === 'log' ? 'on' : ''}">Lịch sử (${logList.length})</button></div>
-        ${cbFl.sub === 'tx' ? `<div class="toolbar" style="margin:0"><input id="ff" type="date" value="${cbFl.from}" aria-label="Từ ngày"><input id="ft" type="date" value="${cbFl.to}" aria-label="Đến ngày">
+        ${cbFl.sub === 'tx' ? `<div class="toolbar" style="margin:0">
           <select id="fch" aria-label="Kênh"><option value="">Tất cả kênh</option><option value="tienmat" ${cbFl.channel === 'tienmat' ? 'selected' : ''}>Tiền mặt</option><option value="chuyenkhoan" ${cbFl.channel === 'chuyenkhoan' ? 'selected' : ''}>Chuyển khoản</option></select>
-          <select id="fk" aria-label="Loại"><option value="">Tất cả loại</option><option value="nap" ${cbFl.kind === 'nap' ? 'selected' : ''}>Nạp</option><option value="rut" ${cbFl.kind === 'rut' ? 'selected' : ''}>Rút</option><option value="dieuchinh" ${cbFl.kind === 'dieuchinh' ? 'selected' : ''}>Điều chỉnh</option></select></div>` : ''}
+          <select id="fk" aria-label="Loại"><option value="">Tất cả loại</option><option value="chuyen" ${cbFl.kind === 'chuyen' ? 'selected' : ''}>Chuyển quỹ</option><option value="dieuchinh" ${cbFl.kind === 'dieuchinh' ? 'selected' : ''}>Điều chỉnh</option></select></div>` : ''}
       </div>
       ${cbFl.sub === 'tx' ? (d.rows.length ? `<div class="table-wrap"><table><thead><tr><th>Ngày</th>${multi() ? '<th>Cơ sở</th>' : ''}<th>Loại</th><th class="num">Số tiền</th><th>Ghi chú</th><th></th></tr></thead>
         <tbody>${d.rows.map(x => `<tr><td>${dmyFull(x.date)}</td>${multi() ? `<td>${esc(x.branch || '')}</td>` : ''}<td><span class="badge ${kindCls(x.kind)}">${esc(CB_KIND[x.kind] || x.kind)} · ${esc(CB_CH[x.channel] || x.channel)}</span></td>
@@ -319,12 +331,20 @@ async function tienMatCk(el, signal) {
           <td class="num"><div class="row-act"><button class="icon-btn act-edit" data-adj="${x.id}" title="Sửa" aria-label="Sửa">${ic('pencil')}</button><button class="icon-btn" data-del="${x.id}" title="Xóa" aria-label="Xóa">${ic('trash')}</button></div></td></tr>`).join('')}</tbody></table></div>` : '<p class="empty">Chưa có phiếu.</p>') : cbLogHtml(d.log)}
     </div>`;
   const again = () => tienMatCk(el);
-  $('#btnAddCb', el).onclick = () => openCbAdd(again);
+  $('#cbPer', el).onchange = e => {
+    cbFl.period = e.target.value;
+    localStorage.setItem('tc-cb-period', cbFl.period);
+    if (cbFl.period === 'custom' && (!cbFl.from || !cbFl.to)) { cbFl.from = d.from; cbFl.to = d.to; }
+    again();
+  };
+  if ($('#ff', el)) {
+    $('#ff', el).onchange = e => { cbFl.from = e.target.value || cbFl.from; again(); };
+    $('#ft', el).onchange = e => { cbFl.to = e.target.value || cbFl.to; again(); };
+  }
+  $('#btnSwapCb', el).onclick = () => openCbSwap(again);
   $('#btnAdjBal', el).onclick = () => openCbAdjustBal(d, again);
   $$('[data-sub]', el).forEach(b => b.onclick = () => { cbFl.sub = b.dataset.sub; again(); });
   if (cbFl.sub === 'tx') {
-    $('#ff', el).onchange = e => { cbFl.from = e.target.value || cbFl.from; again(); };
-    $('#ft', el).onchange = e => { cbFl.to = e.target.value || cbFl.to; again(); };
     $('#fch', el).onchange = e => { cbFl.channel = e.target.value; again(); };
     $('#fk', el).onchange = e => { cbFl.kind = e.target.value; again(); };
     $$('[data-adj]', el).forEach(b => b.onclick = () => { const row = d.rows.find(x => String(x.id) === b.dataset.adj); if (row) openCbAdjustRow(row, again); });

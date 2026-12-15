@@ -310,7 +310,7 @@ export function createApp({ demo = false, syncSecret = '', khoUrl = 'https://ken
     needCashBank(user);
     const t = todayStr(), from = query.from ? date(query.from) : addDays(t, -29), to = query.to ? date(query.to) : t;
     const ch = CB_CHANNELS.has(query.channel) ? query.channel : '';
-    const kd = CB_KINDS.has(query.kind) ? query.kind : '';
+    const kd = query.kind === 'chuyen' ? 'chuyen' : (CB_KINDS.has(query.kind) ? query.kind : '');
     const rc = CB_RECS.has(query.reconciled) ? query.reconciled : '';
     const [ids, mine] = await Promise.all([scopeIds(user, req, query), myBranches(user)]);
     const allIds = mine.map(b => b.id);
@@ -318,7 +318,8 @@ export function createApp({ demo = false, syncSecret = '', khoUrl = 'https://ken
     const list = inList(ids), allList = inList(allIds);
     const conds = [`c.branch_id in (${list})`, 'c.date between ? and ?'], args = [from, to];
     if (ch) { conds.push('c.channel = ?'); args.push(ch); }
-    if (kd) { conds.push('c.kind = ?'); args.push(kd); }
+    if (kd === 'chuyen') conds.push("c.kind in ('nap', 'rut')");
+    else if (kd) { conds.push('c.kind = ?'); args.push(kd); }
     if (rc) { conds.push('c.reconciled = ?'); args.push(rc); }
     const [mainAll, mainPerRows, cbAllRows, rows, periodAgg, logs] = await Promise.all([
       mainBalancesByBranch(q, allIds, t, khoC.daily),
@@ -326,8 +327,9 @@ export function createApp({ demo = false, syncSecret = '', khoUrl = 'https://ken
           coalesce((select sum(cash) from tc_revenue where branch_id in (${list}) and date between ? and ? ${SINCE('tc_revenue')}), 0) rc,
           coalesce((select sum(transfer) from tc_revenue where branch_id in (${list}) and date between ? and ? ${SINCE('tc_revenue')}), 0) rb,
           coalesce((select sum(amount) from tc_expenses where branch_id in (${list}) and method = 'tienmat' and date between ? and ? ${SINCE('tc_expenses')}), 0) ec,
-          coalesce((select sum(amount) from tc_expenses where branch_id in (${list}) and method = 'chuyenkhoan' and date between ? and ? ${SINCE('tc_expenses')}), 0) eb`,
-        from, to, from, to, from, to, from, to),
+          coalesce((select sum(amount) from tc_expenses where branch_id in (${list}) and method = 'chuyenkhoan' and date between ? and ? ${SINCE('tc_expenses')}), 0) eb,
+          coalesce((select sum(amount) from tc_expenses where branch_id in (${list}) and method = 'tkchitieu' and date between ? and ? ${SINCE('tc_expenses')}), 0) ef`,
+        from, to, from, to, from, to, from, to, from, to),
       q(`select branch_id, channel, coalesce(sum(case when kind = 'nap' then amount when kind = 'rut' then -amount else amount end), 0) v
         from tc_cashbank where branch_id in (${allList}) and date <= ? ${SINCE('tc_cashbank')} group by branch_id, channel`, t),
       q(`select c.*, b.name branch, u.name by_name, ru.name rec_by_name, uu.name upd_by_name
@@ -364,11 +366,12 @@ export function createApp({ demo = false, syncSecret = '', khoUrl = 'https://ken
     const summary = {
       main_cash, main_bank, main_total: main_cash + main_bank,
       main_rev_cash: Number(mp.rc) || 0, main_rev_bank: (Number(mp.rb) || 0) + khoPerAuto,
-      main_out_cash: Number(mp.ec) || 0, main_out_bank: Number(mp.eb) || 0,
+      main_out_cash: Number(mp.ec) || 0, main_out_bank: Number(mp.eb) || 0, main_out_fund: Number(mp.ef) || 0,
       cb_delta_cash, cb_delta_bank, cb_delta_total: cb_delta_cash + cb_delta_bank,
       adj_cash: main_cash + cb_delta_cash, adj_bank: main_bank + cb_delta_bank, adj_total: main_cash + main_bank + cb_delta_cash + cb_delta_bank,
       period_nap_cash: 0, period_rut_cash: 0, period_adj_cash: 0,
       period_nap_bank: 0, period_rut_bank: 0, period_adj_bank: 0,
+      period_swap_total: 0,
       cnt_chua: 0, cnt_khop: 0, cnt_lech: 0,
     };
     for (const r of periodAgg) {
@@ -380,6 +383,7 @@ export function createApp({ demo = false, syncSecret = '', khoUrl = 'https://ken
       else if (r.reconciled === 'lech') summary.cnt_lech += c;
       else summary.cnt_chua += c;
     }
+    summary.period_swap_total = summary.period_nap_cash + summary.period_nap_bank;
     return {
       from, to, kho_warn: khoC.warn, summary, by_branch,
       rows: rows.map(r => ({ ...r, amount: Number(r.amount) || 0, delta: cbDeltaOf(r.kind, Number(r.amount) || 0) })),
@@ -443,20 +447,16 @@ export function createApp({ demo = false, syncSecret = '', khoUrl = 'https://ken
   R('POST', '/api/cashbank', cbGuard(async ({ user, body }) => {
     needCashBank(user);
     const b = await pickCbBranch(user, body), d = await okDate(body.date, b), kind = String(body.kind || '');
+    if (!['tm_sang_ck', 'ck_sang_tm'].includes(kind)) throw bad('Chỉ hỗ trợ Chuyển TM → CK hoặc Chuyển CK → TM');
     const amount = money(body.amount, 'số tiền', 1), note = str(body.note, 'ghi chú', 300, false), at = now().toISOString();
-    if (kind === 'tm_sang_ck' || kind === 'ck_sang_tm') {
-      const fromCh = kind === 'tm_sang_ck' ? 'tienmat' : 'chuyenkhoan', toCh = kind === 'tm_sang_ck' ? 'chuyenkhoan' : 'tienmat';
-      const tag = kind === 'tm_sang_ck' ? '[Chuyển TM → CK]' : '[Chuyển CK → TM]';
-      const fullNote = (note ? `${tag} ${note}` : tag).slice(0, 300);
-      return await tx(async () => {
-        const id1 = Number((await run("insert into tc_cashbank (branch_id, date, channel, kind, amount, note, reconciled, user_id, created_at) values (?,?,?,?,?,?,'chua',?,?)", b, d, fromCh, 'rut', amount, fullNote, user.id, at)).lastInsertRowid);
-        const id2 = Number((await run("insert into tc_cashbank (branch_id, date, channel, kind, amount, note, reconciled, user_id, created_at) values (?,?,?,?,?,?,'chua',?,?)", b, d, toCh, 'nap', amount, fullNote, user.id, at)).lastInsertRowid);
-        return { id: id1, pair_id: id2 };
-      });
-    }
-    if (!['nap', 'rut'].includes(kind)) throw bad('Loại giao dịch không hợp lệ');
-    const ch = String(body.channel || ''); if (!CB_CHANNELS.has(ch)) throw bad('Hình thức phải là Tiền mặt hoặc Chuyển khoản');
-    return { id: Number((await run("insert into tc_cashbank (branch_id, date, channel, kind, amount, note, reconciled, user_id, created_at) values (?,?,?,?,?,?,'chua',?,?)", b, d, ch, kind, amount, note, user.id, at)).lastInsertRowid) };
+    const fromCh = kind === 'tm_sang_ck' ? 'tienmat' : 'chuyenkhoan', toCh = kind === 'tm_sang_ck' ? 'chuyenkhoan' : 'tienmat';
+    const tag = kind === 'tm_sang_ck' ? '[Chuyển TM → CK]' : '[Chuyển CK → TM]';
+    const fullNote = (note ? `${tag} ${note}` : tag).slice(0, 300);
+    return await tx(async () => {
+      const id1 = Number((await run("insert into tc_cashbank (branch_id, date, channel, kind, amount, note, reconciled, user_id, created_at) values (?,?,?,?,?,?,'chua',?,?)", b, d, fromCh, 'rut', amount, fullNote, user.id, at)).lastInsertRowid);
+      const id2 = Number((await run("insert into tc_cashbank (branch_id, date, channel, kind, amount, note, reconciled, user_id, created_at) values (?,?,?,?,?,?,'chua',?,?)", b, d, toCh, 'nap', amount, fullNote, user.id, at)).lastInsertRowid);
+      return { id: id1, pair_id: id2 };
+    });
   }));
 
   R('POST', '/api/cashbank/:id/adjust', cbGuard(async ({ user, params, body }) => {
