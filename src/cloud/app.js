@@ -276,14 +276,21 @@ export function createApp({ demo = false, syncSecret = '', khoUrl = 'https://ken
     return { ok: true };
   });
 
-  // ---------- Sổ riêng Tiền mặt & Chuyển khoản (Cách 1: kế thừa 1 chiều từ Bảng chính; chỉ TỔNG & Kế Toán) ----------
+  // ---------- Sổ riêng Tiền mặt & Chuyển khoản (Cách 1: kế thừa 1 chiều từ Bảng chính; TỔNG, Kế Toán & Quản lý chi nhánh) ----------
   const CB_CHANNELS = new Set(['tienmat', 'chuyenkhoan']);
   const CB_KINDS = new Set(['nap', 'rut', 'dieuchinh']);
   const CB_RECS = new Set(['chua', 'khop', 'lech']);
   const cbDeltaOf = (kind, amt) => (kind === 'nap' ? amt : kind === 'rut' ? -amt : amt);
-  const canCashBank = u => isChain(u) || isAcc(u);
-  const needCashBank = u => { if (!canCashBank(u)) throw bad('Chỉ TỔNG và Kế Toán được truy cập sổ Tiền mặt & Chuyển khoản', 403); };
+  const canCashBank = u => isChain(u) || isAcc(u) || (u.role === 'quanly' && !!u.branch_id);
+  const needCashBank = u => { if (!canCashBank(u)) throw bad('Leader không có quyền truy cập sổ Tiền mặt & Chuyển khoản', 403); };
   const pickCbBranch = async (user, body) => {
+    if (!isChain(user) && !isAcc(user)) {
+      const own = await writeBranch(user);
+      if (body.branch_id != null && body.branch_id !== '' && Number(body.branch_id) !== own) {
+        throw bad('Bạn chỉ được thao tác trên chi nhánh của mình', 403);
+      }
+      return own;
+    }
     const b = int(body.branch_id, 'chi nhánh', { min: 1 });
     if (isAcc(user)) { if (!(await grantedIds(user)).includes(b)) throw bad('Bạn chưa được phân quyền chi nhánh này', 403); return b; }
     if (!await q1('select 1 from tc_branches where id = ? and active = 1', b)) throw bad('Chi nhánh không hợp lệ');

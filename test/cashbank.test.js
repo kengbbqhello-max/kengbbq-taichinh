@@ -115,25 +115,59 @@ test('Cách 1 (ví dụ Ngày 1 -> Ngày 2): kế thừa 1 chiều Bảng chính
   } finally { s.close(); }
 });
 
-test('Phân quyền chặt (RBAC): Quản lý chi nhánh & Leader bị chặn 403; Kế Toán chỉ thao tác chi nhánh được cấp (gồm Kho Tổng)', async () => {
+test('Phân quyền chặt (RBAC): Leader bị chặn 403; Quản lý chi nhánh thao tác đúng chi nhánh mình; Kế Toán theo chi nhánh được cấp', async () => {
   const s = await boot();
   try {
     const admin = await s.as('admin');
     const kt1 = await s.as('kt1'); // được cấp [1, 9001], KHÔNG được cấp 2
-    const ql1 = await s.as('ql1');
+    const ql1 = await s.as('ql1'); // Quản lý chi nhánh Q1 (branch 1)
+    const ql1TryQ3 = await s.as('ql1', 2); // thử gửi header x-branch: 2
     const lead1 = await s.as('lead1');
 
-    // Quản lý chi nhánh & Leader bị chặn 403 toàn bộ route /api/cashbank*
-    for (const actor of [ql1, lead1]) {
-      assert.equal((await actor('GET', '/api/cashbank')).status, 403);
-      assert.equal((await actor('GET', '/api/cashbank/report?period=7')).status, 403);
-      assert.equal((await actor('POST', '/api/cashbank', { branch_id: 1, date: today(), kind: 'nap', channel: 'tienmat', amount: 100000 })).status, 403);
-      assert.equal((await actor('POST', '/api/cashbank/reconcile-balance', { branch_id: 1, date: today(), channel: 'tienmat', actual_balance: 0, reason: 'x' })).status, 403);
-    }
+    // Leader bị chặn 403 toàn bộ route /api/cashbank*
+    assert.equal((await lead1('GET', '/api/cashbank')).status, 403);
+    assert.equal((await lead1('GET', '/api/cashbank/report?period=7')).status, 403);
+    assert.equal((await lead1('POST', '/api/cashbank', { branch_id: 1, date: today(), kind: 'tm_sang_ck', amount: 100000 })).status, 403);
+    assert.equal((await lead1('POST', '/api/cashbank/reconcile-balance', { branch_id: 1, date: today(), channel: 'tienmat', actual_balance: 0, reason: 'x' })).status, 403);
 
-    // Admin tạo 1 phiếu chuyển quỹ ở Q3 (branch 2) — ngoài phạm vi kt1
+    // Admin tạo 1 phiếu chuyển quỹ ở Q3 (branch 2) — ngoài phạm vi ql1 và kt1
     const q3Entry = await admin('POST', '/api/cashbank', { branch_id: 2, date: today(), kind: 'tm_sang_ck', amount: 500000, note: 'Quỹ Q3' });
     assert.equal(q3Entry.status, 200);
+
+    // Quản lý chi nhánh ql1 (branch 1) KHÔNG được xem/ghi/sửa/đối chiếu/xóa ở Q3 (branch 2)
+    const qlGetTryQ3 = await ql1TryQ3('GET', '/api/cashbank?branch=2');
+    assert.equal(qlGetTryQ3.status, 200);
+    assert.deepStrictEqual(Object.keys(qlGetTryQ3.data.by_branch), ['1']);
+    assert.equal(qlGetTryQ3.data.rows.length, 0);
+    const qlRepTryQ3 = await ql1TryQ3('GET', '/api/cashbank/report?period=7&branch=2');
+    assert.equal(qlRepTryQ3.status, 200);
+    assert.deepStrictEqual(qlRepTryQ3.data.cols.map(c => c.id), [1]);
+
+    assert.equal((await ql1('POST', '/api/cashbank', { branch_id: 2, date: today(), kind: 'tm_sang_ck', amount: 100000 })).status, 403);
+    assert.equal((await ql1('POST', '/api/cashbank/reconcile-balance', { branch_id: 2, date: today(), channel: 'tienmat', actual_balance: 100000, reason: 'lậu' })).status, 403);
+    assert.equal((await ql1('POST', `/api/cashbank/${q3Entry.data.id}/reconcile`, { status: 'khop', note: '' })).status, 403);
+    assert.equal((await ql1('POST', `/api/cashbank/${q3Entry.data.id}/adjust`, { amount: 200000, reason: 'sửa lậu' })).status, 403);
+    assert.equal((await ql1('POST', `/api/cashbank/${q3Entry.data.id}/delete`, {})).status, 403);
+
+    // Quản lý chi nhánh ql1 thao tác đầy đủ trên Q1 (branch 1): Chuyển TM↔CK, Điều chỉnh số dư, Sửa phiếu, Xóa phiếu
+    assert.equal((await ql1('POST', '/api/revenue', { date: today(), cash: 2000000, transfer: 1000000 })).status, 200);
+    const qlSw = await ql1('POST', '/api/cashbank', { date: today(), kind: 'tm_sang_ck', amount: 400000, note: 'Nộp NH cuối ca' });
+    assert.equal(qlSw.status, 200);
+    assert.ok(qlSw.data.id && qlSw.data.pair_id);
+    let qlCb = (await ql1('GET', '/api/cashbank')).data;
+    assert.equal(qlCb.summary.main_cash, 2000000);
+    assert.equal(qlCb.summary.main_bank, 1000000);
+    assert.equal(qlCb.summary.adj_cash, 1600000);
+    assert.equal(qlCb.summary.adj_bank, 1400000);
+
+    const qlBal = await ql1('POST', '/api/cashbank/reconcile-balance', { branch_id: 1, date: today(), channel: 'tienmat', actual_balance: 1550000, reason: 'Kiểm két cuối ngày' });
+    assert.equal(qlBal.status, 200);
+    assert.equal(qlBal.data.diff, -50000);
+    assert.equal((await ql1('POST', `/api/cashbank/${qlSw.data.id}/adjust`, { amount: 450000, reason: 'Đếm lại tiền nộp' })).status, 200);
+    assert.equal((await ql1('POST', `/api/cashbank/${qlBal.data.entry_id}/delete`, { reason: 'Tìm thấy 50k' })).status, 200);
+    qlCb = (await ql1('GET', '/api/cashbank')).data;
+    assert.equal(qlCb.summary.adj_cash, 1550000); // 2.000k - 450k
+    assert.equal(qlCb.summary.adj_bank, 1400000); // 1.000k + 400k
 
     // Kế Toán kt1 KHÔNG được tạo/sửa/đối chiếu/xóa ở Q3 (branch 2)
     assert.equal((await kt1('POST', '/api/cashbank', { branch_id: 2, date: today(), kind: 'tm_sang_ck', amount: 100000 })).status, 403);

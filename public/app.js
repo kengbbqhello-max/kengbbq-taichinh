@@ -6,7 +6,7 @@ const xlsx = async (file, sheets) => { const { buildXlsx } = await import('/xlsx
 const me = { user: null, chain: false, acc: false, leader: false, demo: false, cats: [], chitieu: [], nap: '', mua: [], op: [], methods: {}, branches: [] };
 const multi = () => me.branches.length > 1 && (me.acc || !me.user.branch_id);
 const canWrite = () => !!me.user.branch_id || me.acc;
-const canCb = () => me.chain || me.acc;
+const canCb = () => !me.leader;
 const pickSel = (id = 'b', label = 'Chi nhánh', skip = 0) => {
   if (!me.chain && !me.acc) return '';
   const cur = localStorage.getItem('nv-branch') || '';
@@ -177,7 +177,7 @@ async function chiPhi(el, signal) {
   $$('[data-x]', el).forEach(b => b.onclick = safe(async () => { if (await confirmBox('Xóa khoản chi phí này?')) { await post(`/api/expenses/${b.dataset.x}/delete`); clearReportMem(); chiPhi(el); } }));
 }
 
-// ================= TIỀN MẶT & CHUYỂN KHOẢN (chỉ TỔNG & Kế Toán) =================
+// ================= TIỀN MẶT & CHUYỂN KHOẢN (TỔNG, Kế Toán & Quản lý chi nhánh) =================
 const CB_PERIODS = { 7: '7 ngày gần nhất', 30: '30 ngày gần nhất', 90: '90 ngày gần nhất', thang: 'Tháng này', custom: 'Tùy chọn ngày' };
 const cbFl = { period: localStorage.getItem('tc-cb-period') || '30', from: '', to: '', channel: '', kind: '', sub: 'tx' };
 if (!CB_PERIODS[cbFl.period]) cbFl.period = '30';
@@ -226,10 +226,8 @@ function openCbSwap(done) {
 }
 
 function openCbAdjustBal(data, done) {
-  const cur = localStorage.getItem('nv-branch') || '';
-  const defBr = me.branches.some(b => String(b.id) === cur) ? cur : String(me.branches[0]?.id || '');
   const d = modal(`<h2>Điều chỉnh số dư</h2><form id="f"><div class="form-grid">
-    <p><label for="b">Chi nhánh</label><select id="b">${me.branches.map(b => `<option value="${b.id}" ${String(b.id) === defBr ? 'selected' : ''}>${esc(b.name)}</option>`).join('')}</select></p>
+    ${pickSel()}
     <p><label for="ch">Hình thức</label><select id="ch"><option value="tienmat">Tiền mặt</option><option value="chuyenkhoan">Chuyển khoản</option></select></p>
     ${dateInput('d')}</div>
     <div id="pv" class="cb-preview"></div>
@@ -237,8 +235,9 @@ function openCbAdjustBal(data, done) {
     <p><label for="r" id="rl">Lý do</label><input id="r" maxlength="300"></p></div>
     <div class="row" style="margin-top:16px"><button type="button" data-close>Hủy</button><button class="primary">Lưu</button></div></form>`, 'dlg-sm');
   const f = $('#f', d); bindSignedMoney(f);
+  const brId = () => Number($('#b', f)?.value || me.branches[0]?.id);
   const infoOf = () => {
-    const x = data.by_branch[$('#b', f).value] || { main_cash: 0, main_bank: 0, cb_cash: 0, cb_bank: 0, adj_cash: 0, adj_bank: 0 };
+    const x = data.by_branch[brId()] || { main_cash: 0, main_bank: 0, cb_cash: 0, cb_bank: 0, adj_cash: 0, adj_bank: 0 };
     return $('#ch', f).value === 'tienmat'
       ? { main: x.main_cash, adj: x.adj_cash }
       : { main: x.main_bank, adj: x.adj_bank };
@@ -251,10 +250,10 @@ function openCbAdjustBal(data, done) {
     $('#r', f).required = diff !== 0;
   };
   const syncActual = () => { setSmny($('#act', f), infoOf().adj); renderPv(); };
-  $('#b', f).onchange = syncActual; $('#ch', f).onchange = syncActual; $('#act', f).addEventListener('input', renderPv); syncActual();
+  if ($('#b', f)) $('#b', f).onchange = syncActual; $('#ch', f).onchange = syncActual; $('#act', f).addEventListener('input', renderPv); syncActual();
   f.onsubmit = safe(async e => {
     e.preventDefault();
-    await post('/api/cashbank/reconcile-balance', { branch_id: Number($('#b', f).value), date: $('#d', f).value, channel: $('#ch', f).value, actual_balance: smv($('#act', f)), reason: $('#r', f).value });
+    await post('/api/cashbank/reconcile-balance', { branch_id: brId(), date: $('#d', f).value, channel: $('#ch', f).value, actual_balance: smv($('#act', f)), reason: $('#r', f).value });
     clearReportMem(); d.close(); toast('Đã cập nhật'); done();
   });
 }
