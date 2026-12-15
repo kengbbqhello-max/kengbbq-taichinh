@@ -304,3 +304,13 @@ test('Đợt 2B: Direct PG đọc Kiểm Kho & Kho Tổng khớp 1-1 (0 gọi HT
     await db.close();
   }
 });
+
+test('mobile topbar có .top-act gồm nút Đổi mật khẩu khi noMore + Đăng xuất và sửa hover', async () => {
+  const { readFileSync } = await import('node:fs');
+  const app = readFileSync(new URL('../public/app.js', import.meta.url), 'utf8');
+  const style = readFileSync(new URL('../public/style.css', import.meta.url), 'utf8');
+  assert.match(app, /<div class="top-act">\$\{noMore \? `<button class="icon-btn" data-pw[^>]*>\$\{ic\('key'\)\}<\/button>` : ''\}<button class="icon-btn" data-logout/);
+  assert.match(style, /\.topbar \.top-act\s*\{/);
+  assert.match(style, /\.topbar \.icon-btn:hover\s*\{/);
+  assert.match(style, /\.tabbar button:not\(\.on\):hover\s*\{/);
+});
