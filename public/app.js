@@ -178,9 +178,10 @@ async function chiPhi(el, signal) {
 }
 
 // ================= TIỀN MẶT & CHUYỂN KHOẢN (TỔNG, Kế Toán & Quản lý chi nhánh) =================
-const CB_PERIODS = { all: 'Lũy kế', today: 'Hôm nay', 7: '7 ngày gần nhất', thang: 'Tháng này', custom: 'Tùy chọn ngày' };
+const CB_PERIODS = [['all', 'Lũy kế'], ['today', 'Hôm nay'], ['7', '7 ngày gần nhất'], ['thang', 'Tháng này'], ['custom', 'Tùy chọn ngày']];
+const CB_PERIOD_SET = new Set(CB_PERIODS.map(x => x[0]));
 const cbFl = { period: localStorage.getItem('tc-cb-period') || 'all', from: '', to: '', channel: '', kind: '', sub: 'tx' };
-if (!CB_PERIODS[cbFl.period]) cbFl.period = 'all';
+if (!CB_PERIOD_SET.has(cbFl.period)) cbFl.period = 'all';
 const CB_CH = { tienmat: 'TM', chuyenkhoan: 'CK' };
 const CB_CH_FULL = { tienmat: 'Tiền mặt', chuyenkhoan: 'Chuyển khoản' };
 const CB_KIND = { nap: 'Chuyển vào', rut: 'Chuyển ra', dieuchinh: 'Điều chỉnh' };
@@ -299,7 +300,7 @@ async function tienMatCk(el, signal) {
   const swapTot = s.period_swap_total ?? ((s.period_nap_cash || 0) + (s.period_nap_bank || 0)), adjTot = (s.period_adj_cash || 0) + (s.period_adj_bank || 0);
   const logList = d.log.filter(l => l.action !== 'reconcile_row');
   const kindCls = k => k === 'nap' ? 'ok' : k === 'rut' ? 'bad' : 'warn';
-  const cbPerSel = `<select id="cbPer" aria-label="Kỳ lọc">${Object.entries(CB_PERIODS).map(([k, l]) => `<option value="${k}" ${k === cbFl.period ? 'selected' : ''}>${l}</option>`).join('')}</select>`;
+  const cbPerSel = `<select id="cbPer" aria-label="Kỳ lọc">${CB_PERIODS.map(([k, l]) => `<option value="${k}" ${k === cbFl.period ? 'selected' : ''}>${l}</option>`).join('')}</select>`;
   const rangeLabel = isAll ? `Lũy kế đến ${dmyFull(d.to)}` : (d.from === d.to ? dmyFull(d.to) : `${dmyFull(d.from)} đến ${dmyFull(d.to)}`);
   el.innerHTML = `<div class="page-head"><div><h1>Tiền mặt & Chuyển khoản</h1><div class="upd">${rangeLabel}</div></div><div class="row cb-actions" style="flex:0 0 auto">${cbPerSel}<button id="btnAdjBal">Điều chỉnh số dư</button><button class="primary" id="btnSwapCb">${ic('arrow')} Chuyển TM ↔ CK</button></div></div>
     ${cbFl.period === 'custom' ? `<div class="cb-dates"><label>Từ <input id="ff" type="date" value="${d.from}" max="${today()}"></label><label>Đến <input id="ft" type="date" value="${d.to}" max="${today()}"></label></div>` : ''}
