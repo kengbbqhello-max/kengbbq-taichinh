@@ -4,9 +4,13 @@ import { $, $$, api, post, esc, vnd, today, addDays, dmy, dmyFull, dow, toast, s
 const xlsx = async (file, sheets) => { const { buildXlsx } = await import('/xlsx-lite.js'); download(new Blob([buildXlsx(sheets)], { type: XLSX_T }), file); };
 
 const me = { user: null, chain: false, acc: false, leader: false, demo: false, cats: [], chitieu: [], nap: '', mua: [], op: [], methods: {}, branches: [] };
-const multi = () => me.branches.length > 1 && !me.user.branch_id;
+const multi = () => me.branches.length > 1 && (me.acc || !me.user.branch_id);
 const canWrite = () => !!me.user.branch_id || me.acc;
-const pickSel = (id = 'b', label = 'Chi nhánh', skip = 0) => me.chain || me.acc ? `<p><label for="${id}">${label}</label><select id="${id}">${me.branches.filter(b => b.id !== skip).map(b => `<option value="${b.id}">${esc(b.name)}</option>`).join('')}</select></p>` : '';
+const pickSel = (id = 'b', label = 'Chi nhánh', skip = 0) => {
+  if (!me.chain && !me.acc) return '';
+  const cur = localStorage.getItem('nv-branch') || '';
+  return `<p><label for="${id}">${label}</label><select id="${id}">${me.branches.filter(b => b.id !== skip).map(b => `<option value="${b.id}" ${String(b.id) === cur ? 'selected' : ''}>${esc(b.name)}</option>`).join('')}</select></p>`;
+};
 const viewOnly = () => canWrite() ? '' : `<div class="notice">${ic('alert')} Tài khoản tổng chỉ xem. Muốn nhập số liệu, hãy đăng nhập tài khoản của chi nhánh.</div>`;
 const PERIODS = { 7: '7 ngày gần nhất', 30: '30 ngày gần nhất', 90: '90 ngày gần nhất', thang: 'Tháng này' };
 let per = localStorage.getItem('tc-period') || '7'; if (!PERIODS[per]) per = '7';

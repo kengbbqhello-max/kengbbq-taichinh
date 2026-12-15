@@ -314,3 +314,67 @@ test('mobile topbar có .top-act gồm nút Đổi mật khẩu khi noMore + Đ�
   assert.match(style, /\.topbar \.icon-btn:hover\s*\{/);
   assert.match(style, /\.tabbar button:not\(\.on\):hover\s*\{/);
 });
+
+test('Kế Toán (ketoan) vẫn thấy & nhập được đủ 3 chi nhánh + Kho Tổng theo tc_grants kể cả khi có branch_id cũ', async () => {
+  const { server, db, rawDb, app } = await createCloudApp({
+    syncSecret: 'sec',
+    seed: async ({ run, hashPw }) => {
+      const pw = await hashPw('demo1234');
+      await run("insert into tc_branches (id, name) values (1, 'Kẻng Hoà Hưng'), (2, 'Kẻng Xô Viết')");
+      // Giả lập đúng dữ liệu live: tài khoản ketoan bị dính branch_id = 1 từ Hub cũ, nhưng tc_grants đã cấp [1, 2, 9001]
+      const uid = Number((await run("insert into tc_users (username, name, role, pass, branch_id) values ('kt_legacy', 'Quốc Huy', 'ketoan', ?, 1)", pw)).lastInsertRowid);
+      for (const b of [1, 2, KHOTONG.id]) await run('insert into tc_grants (user_id, branch_id) values (?, ?)', uid, b);
+    },
+  });
+  await new Promise(r => server.listen(0, r));
+  const base = `http://localhost:${server.address().port}`;
+  try {
+    const loginRes = await fetch(base + '/api/auth/login', {
+      method: 'POST', headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ username: 'kt_legacy', password: 'demo1234' }),
+    });
+    assert.equal(loginRes.status, 200);
+    const cookie = loginRes.headers.get('set-cookie').split(';')[0];
+    const req = (m, p, body) => fetch(base + p, {
+      method: m, headers: { 'Content-Type': 'application/json', cookie },
+      body: body ? JSON.stringify(body) : undefined,
+    }).then(async r => ({ status: r.status, data: await r.json().catch(() => ({})) }));
+
+    // 1. /api/auth/me phải trả đủ 3 chi nhánh [1, 2, 9001] và user.branch_id = null
+    const me = await req('GET', '/api/auth/me');
+    assert.equal(me.status, 200);
+    assert.equal(me.data.acc, true);
+    assert.equal(me.data.user.branch_id, null);
+    assert.deepEqual(me.data.branches.map(b => b.id).sort((a, b) => a - b), [1, 2, KHOTONG.id]);
+
+    // 2. Đọc & nhập thu chi cho Kho Tổng (9001) và chi nhánh 2 đều phải 200 OK
+    const rKho = await req('POST', '/api/revenue', { branch_id: KHOTONG.id, date: today(), cash: 500000, transfer: 0, note: 'Thu dịch vụ kho' });
+    assert.equal(rKho.status, 200);
+    const cKho = await req('POST', '/api/costs', { branch_id: KHOTONG.id, date: today(), cat: 'Mặt bằng', method: 'chuyenkhoan', amount: 1000000, note: 'Thuê kho' });
+    assert.equal(cKho.status, 200);
+    const cBr2 = await req('POST', '/api/costs', { branch_id: 2, date: today(), cat: 'Điện nước', method: 'tienmat', amount: 300000, note: 'Điện Xô Viết' });
+    assert.equal(cBr2.status, 200);
+
+    // 3. Lọc theo từng chi nhánh (branch=9001, branch=2) hoạt động đúng, không bị khóa vào branch 1
+    const revKho = await req('GET', `/api/revenue?branch=${KHOTONG.id}`);
+    assert.equal(revKho.status, 200);
+    assert.equal(revKho.data.length, 1);
+    assert.equal(revKho.data[0].branch_id, KHOTONG.id);
+    const exp2 = await req('GET', '/api/expenses?branch=2');
+    assert.equal(exp2.status, 200);
+    assert.equal(exp2.data.length, 1);
+    assert.equal(exp2.data[0].branch_id, 2);
+
+    // 4. Sync ketoan từ Hub kể cả gửi branch_id=1 phải tự chuẩn hóa branch_id = null
+    const syncRes = await fetch(base + '/internal/sync', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'X-Sync-Secret': 'sec' },
+      body: JSON.stringify({ branches: [], account: { username: 'kt_legacy', name: 'Quốc Huy', role: 'ketoan', branch_id: 1, active: true } }),
+    });
+    assert.equal(syncRes.status, 200);
+    const row = await rawDb.get("select branch_id from tc_users where username = 'kt_legacy'");
+    assert.equal(row.branch_id, null);
+  } finally {
+    server.closeAllConnections(); server.close(); await db.close();
+  }
+});

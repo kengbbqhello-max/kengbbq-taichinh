@@ -45,15 +45,15 @@ export function createApp({ demo = false, syncSecret = '', khoUrl = 'https://ken
   // ---------- phiên đăng nhập, quyền ----------
   const parseCookie = h => Object.fromEntries(String(h || '').split(';').map(s => s.trim().split('=')).filter(x => x[0]).map(([k, ...v]) => [k, v.join('=')]));
   const userFrom = async req => { const t = parseCookie(req.headers.cookie).sid_tc; return t ? await q1('select u.* from tc_sessions s join tc_users u on u.id = s.user_id where s.token = ? and u.active = 1', t) : null; };
-  const pub = u => ({ id: u.id, username: u.username, name: u.name, role: u.role, branch_id: u.branch_id ?? null });
+  const pub = u => ({ id: u.id, username: u.username, name: u.name, role: u.role, branch_id: isAcc(u) ? null : (u.branch_id ?? null) });
   const activeBranches = async () => await q('select id, name, address from tc_branches where active = 1 order by id');
   const isChain = u => !u.branch_id && u.role === 'quanly';
   const isAcc = u => u.role === 'ketoan';
   const grantedIds = async u => (await q('select g.branch_id id from tc_grants g join tc_branches b on b.id = g.branch_id where g.user_id = ? and b.active = 1', u.id)).map(r => r.id);
-  const myBranches = async u => { const all = await activeBranches(); if (u.branch_id) return all.filter(b => b.id === u.branch_id); if (isAcc(u)) { const g = await grantedIds(u); return all.filter(b => g.includes(b.id)); } return all; }; // Kế Toán chỉ thấy chi nhánh TỔNG đã cấp
+  const myBranches = async u => { const all = await activeBranches(); if (isAcc(u)) { const g = await grantedIds(u); return all.filter(b => g.includes(b.id)); } if (u.branch_id) return all.filter(b => b.id === u.branch_id); return all; }; // Kế Toán luôn theo tc_grants (bỏ qua branch_id cũ nếu có)
   const needMgr = u => { if (u.role === 'leader') throw bad('Leader chỉ nhập chi tiêu bằng tài khoản chi tiêu', 403); }; // doanh thu, lãi lỗ: quản lý và tổng
   const scopeIds = async (user, req, query) => {
-    const all = (await myBranches(user)).map(b => b.id); if (user.branch_id) return all;
+    const all = (await myBranches(user)).map(b => b.id); if (user.branch_id && !isAcc(user)) return all;
     const pick = String(req.headers['x-branch'] || query.branch || 'all'); if (pick === 'all') return all;
     const id = Number(pick); if (!all.includes(id)) throw bad('Chi nhánh không hợp lệ'); return [id];
   };
@@ -268,6 +268,7 @@ export function createApp({ demo = false, syncSecret = '', khoUrl = 'https://ken
     const uid = int(body.user_id, 'tài khoản', { min: 1 }); if (!await q1("select 1 from tc_users where id = ? and role = 'ketoan'", uid)) throw bad('Không phải tài khoản Kế Toán', 404);
     const ids = [...new Set((Array.isArray(body.branch_ids) ? body.branch_ids : []).map(Number))], ok = (await activeBranches()).map(b => b.id); if (ids.some(i => !ok.includes(i))) throw bad('Chi nhánh không hợp lệ');
     await tx(async () => {
+      await run('update tc_users set branch_id = null where id = ? and branch_id is not null', uid);
       await run('delete from tc_grants where user_id = ?', uid);
       if (ids.length) await run('insert into tc_grants (user_id, branch_id) select ?, u.b from unnest(?::int[]) as u(b)', uid, ids);
     });
@@ -291,8 +292,10 @@ export function createApp({ demo = false, syncSecret = '', khoUrl = 'https://ken
           branches.map(b => b.id), branches.map(b => b.name), branches.map(b => b.address), branches.map(b => b.active));
       }
       if (a) {
-        const bid = a.branch_id ? int(a.branch_id, 'chi nhánh', { min: 1 }) : null; if (bid && !await q1('select 1 from tc_branches where id = ?', bid)) throw bad('Chi nhánh chưa có ở TÀI CHÍNH');
-        const role = ROLES.includes(a.role) ? a.role : 'quanly'; if (!bid && role === 'leader') throw bad('Leader phải thuộc một chi nhánh');
+        const role = ROLES.includes(a.role) ? a.role : 'quanly';
+        const bid = role === 'ketoan' ? null : (a.branch_id ? int(a.branch_id, 'chi nhánh', { min: 1 }) : null);
+        if (bid && !await q1('select 1 from tc_branches where id = ?', bid)) throw bad('Chi nhánh chưa có ở TÀI CHÍNH');
+        if (!bid && role === 'leader') throw bad('Leader phải thuộc một chi nhánh');
         const name = str(a.name, 'họ tên', 80), old = await q1('select * from tc_users where username = ?', username), active = a.active === false ? 0 : 1;
         if (old) {
           await run('update tc_users set name = ?, branch_id = ?, role = ?, active = ? where id = ?', name, bid, role, active, old.id);
@@ -337,8 +340,8 @@ export function createApp({ demo = false, syncSecret = '', khoUrl = 'https://ken
               const html = await assetRes.text();
               if (html.includes('</head>')) {
                 let branches;
-                if (u.branch_id) branches = allBr.filter(b => b.id === u.branch_id);
-                else if (isAcc(u)) { const g = await grantedIds(u); branches = allBr.filter(b => g.includes(b.id)); }
+                if (isAcc(u)) { const g = await grantedIds(u); branches = allBr.filter(b => g.includes(b.id)); }
+                else if (u.branch_id) branches = allBr.filter(b => b.id === u.branch_id);
                 else branches = allBr;
                 const mePayload = { user: pub(u), chain: isChain(u), acc: isAcc(u), kho_id: KHOTONG.id, leader: u.role === 'leader', demo, cats: CATS, chitieu: CHITIEU_CATS, nap: NAP, mua: MUA_CATS, op: OP_CATS, methods: METHODS, branches };
                 const safeJson = v => JSON.stringify(v).replace(/[<>&\u2028\u2029]/g, c => '\\u' + c.charCodeAt(0).toString(16).padStart(4, '0'));
