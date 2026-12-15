@@ -15,7 +15,7 @@ export const METHODS = { tienmat: 'Tiền mặt', chuyenkhoan: 'Chuyển khoản
 export const addDays = (d, n) => new Date(Date.parse(d + 'T00:00:00Z') + n * 86400e3).toISOString().slice(0, 10);
 const r0 = n => Math.round(n || 0), pct = (a, b) => (b > 0 ? Math.round(a / b * 1000) / 10 : 0);
 // Số dư đầu kỳ: mỗi chi nhánh một ngày bắt đầu ghi sổ (bảng opening); chỉ tính giao dịch từ ngày đó trở đi. branch_id 0 = quỹ TK chi tiêu (số dư nằm ở cột bank).
-const SINCE = t => `and ${t}.date >= coalesce((select start_date from tc_opening o where o.branch_id = ${t}.branch_id), '')`;
+export const SINCE = t => `and ${t}.date >= coalesce((select start_date from tc_opening o where o.branch_id = ${t}.branch_id), '')`;
 const cell = c => (c && typeof c === 'object' ? c.v : c);
 
 // Kỳ báo cáo luôn kết thúc hôm nay (KIỂM KHO CN chỉ trả số theo "N ngày gần nhất"). period: '7' | '30' | '90' | 'thang'.
@@ -239,6 +239,39 @@ export const fundBalancesByBranch = async (q, ids) => {
   ) t group by branch_id`);
   return new Map(rows.map(r => [r.branch_id, r.v]));
 };
+
+// Số dư Tiền mặt & Ngân hàng của Bảng chính theo từng chi nhánh (1-1 với assets.cash / assets.bank của buildReport).
+// Chỉ đọc; dùng làm nền 1 chiều cho sổ phụ Tiền mặt & Chuyển khoản.
+export async function mainBalancesByBranch(q, ids, today, khoCum = null) {
+  const list = (ids.length ? ids : [0]).join(',');
+  const [rows, opens] = await Promise.all([
+    q(`select branch_id, coalesce(sum(dc), 0) cash, coalesce(sum(db), 0) bank from (
+      select branch_id, cash::bigint as dc, bank::bigint as db from tc_opening where branch_id in (${list})
+      union all
+      select branch_id, cash::bigint as dc, transfer::bigint as db from tc_revenue where branch_id in (${list}) and date <= ? ${SINCE('tc_revenue')}
+      union all
+      select branch_id,
+        case when method = 'tienmat' then (-amount)::bigint else 0 end as dc,
+        case when method = 'chuyenkhoan' then (-amount)::bigint else 0 end as db
+      from tc_expenses where branch_id in (${list}) and method in ('tienmat', 'chuyenkhoan') and date <= ? ${SINCE('tc_expenses')}
+    ) t group by branch_id`, today, today),
+    q(`select branch_id, start_date from tc_opening where branch_id in (${list})`),
+  ]);
+  const stMap = new Map(opens.map(o => [o.branch_id, o.start_date || '']));
+  const out = new Map(ids.map(id => [id, { cash: 0, bank: 0, start_date: stMap.get(id) || '' }]));
+  for (const r of rows) {
+    const cur = out.get(r.branch_id);
+    if (cur) { cur.cash = r0(r.cash); cur.bank = r0(r.bank); }
+  }
+  if (khoCum && out.has(KHOTONG.id)) {
+    const cur = out.get(KHOTONG.id);
+    const st = cur.start_date || '';
+    let auto = 0;
+    for (const [d, x] of khoCum) if (d <= today && d >= st) auto += r0(x);
+    cur.bank += auto;
+  }
+  return out;
+}
 
 function finish(c) {
   c.cogs = c.cogs_ok ? c.cogs_used + c.cogs_waste : null; // giá vốn = xuất dùng (kiểm kho) + hàng hủy đã duyệt

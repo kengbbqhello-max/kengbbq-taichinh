@@ -7,7 +7,7 @@
 //   node server.js --demo    → dữ liệu mẫu trong bộ nhớ
 import crypto from 'node:crypto';
 import { AsyncLocalStorage } from 'node:async_hooks';
-import { buildReport, financeSummary, fetchKho, fetchKhoDirect, fetchTongCached, fundBalance, fundBalancesByBranch, periodRange, addDays, CATS, KHOTONG, MUA_CATS, CHITIEU_CATS, OP_CATS, METHODS, NAP, KHO } from './report.js';
+import { buildReport, financeSummary, fetchKho, fetchKhoDirect, fetchTongCached, fundBalance, fundBalancesByBranch, mainBalancesByBranch, readTongDirect, SINCE, periodRange, addDays, CATS, KHOTONG, MUA_CATS, CHITIEU_CATS, OP_CATS, METHODS, NAP, KHO } from './report.js';
 import { verifySsoWeb, ssoFail } from './sso.js';
 import { edgeCacheJson } from './pg.js';
 
@@ -18,6 +18,7 @@ const amap = (arr, f) => Promise.all(arr.map(f)); // map có await bên trong ca
 const str = (v, name, max = 100, req = true) => { const s = String(v ?? '').trim(); if (req && !s) throw bad(`Thiếu ${name}`); if (s.length > max) throw bad(`${name} quá dài`); return s; };
 const int = (v, name, { min = 0, max = 1e12 } = {}) => { const n = Number(v); if (!Number.isInteger(n) || n < min || n > max) throw bad(`${name} không hợp lệ`); return n; };
 const money = (v, name, min = 0) => { const n = Number(v ?? 0); if (!Number.isFinite(n) || n < min || n > 1e11) throw bad(`${name} không hợp lệ`); return Math.round(n); };
+const signedMoney = (v, name) => { const n = Number(v ?? 0); if (!Number.isFinite(n) || Math.abs(n) > 1e11) throw bad(`${name} không hợp lệ`); return Math.round(n); };
 const DATE = /^\d{4}-\d{2}-\d{2}$/;
 const date = (v, name = 'ngày') => { if (!DATE.test(String(v)) || Number.isNaN(Date.parse(v))) throw bad(`${name} không hợp lệ`); return String(v); };
 const dateStr = d => new Date(d.getTime() + 7 * 3600e3).toISOString().slice(0, 10);
@@ -29,7 +30,7 @@ const BACK_DAYS = 62; // chỉ cho nhập lùi tối đa ~2 tháng, tránh sửa
 export function createApp({ demo = false, syncSecret = '', khoUrl = 'https://kengbbq-kiemkho.pages.dev', khoTongUrl = 'https://kengbbq-tongkho.pages.dev', fetchFn, directPg = false } = {}) {
   const als = new AsyncLocalStorage(), cur = () => als.getStore().db;
   const q = (sql, ...a) => cur().all(sql, ...a), q1 = (sql, ...a) => cur().get(sql, ...a);
-  const ID_TABLES = new Set(['tc_users', 'tc_revenue', 'tc_expenses', 'tc_fund', 'tc_opening_log']);
+  const ID_TABLES = new Set(['tc_users', 'tc_revenue', 'tc_expenses', 'tc_fund', 'tc_opening_log', 'tc_cashbank', 'tc_cashbank_log']);
   const run = async (sql, ...a) => { // giống SQLite: trả { lastInsertRowid, changes }
     const m = /^\s*insert\s+into\s+(\w+)/i.exec(sql);
     if (m && ID_TABLES.has(m[1]) && !/on conflict/i.test(sql)) return { lastInsertRowid: await cur().insert(sql, ...a), changes: 1 };
@@ -274,6 +275,263 @@ export function createApp({ demo = false, syncSecret = '', khoUrl = 'https://ken
     });
     return { ok: true };
   });
+
+  // ---------- Sổ riêng Tiền mặt & Chuyển khoản (Cách 1: kế thừa 1 chiều từ Bảng chính; chỉ TỔNG & Kế Toán) ----------
+  const CB_CHANNELS = new Set(['tienmat', 'chuyenkhoan']);
+  const CB_KINDS = new Set(['nap', 'rut', 'dieuchinh']);
+  const CB_RECS = new Set(['chua', 'khop', 'lech']);
+  const cbDeltaOf = (kind, amt) => (kind === 'nap' ? amt : kind === 'rut' ? -amt : amt);
+  const canCashBank = u => isChain(u) || isAcc(u);
+  const needCashBank = u => { if (!canCashBank(u)) throw bad('Chỉ TỔNG và Kế Toán được truy cập sổ Tiền mặt & Chuyển khoản', 403); };
+  const pickCbBranch = async (user, body) => {
+    const b = int(body.branch_id, 'chi nhánh', { min: 1 });
+    if (isAcc(user)) { if (!(await grantedIds(user)).includes(b)) throw bad('Bạn chưa được phân quyền chi nhánh này', 403); return b; }
+    if (!await q1('select 1 from tc_branches where id = ? and active = 1', b)) throw bad('Chi nhánh không hợp lệ');
+    return b;
+  };
+  const cbGuard = fn => async ctx => {
+    try { return await fn(ctx); }
+    catch (e) { if (e?.code === '42P01') throw bad('Chưa khởi tạo bảng Tiền mặt & CK trên Supabase (hãy chạy file supabase/05-tien-mat-chuyen-khoan.sql trên SQL Editor).', 503); throw e; }
+  };
+  const loadKhoCum = async (ids, t) => {
+    if (!ids.includes(KHOTONG.id) || !khoTongUrl) return { daily: null, warn: '' };
+    const ksRow = await q1('select start_date s from tc_opening where branch_id = ?', KHOTONG.id);
+    const ks = ksRow?.s, cumDays = ks ? Math.min(90, Math.max(1, Math.round((Date.parse(t) - Date.parse(ks)) / 86400e3) + 1)) : 90;
+    const st = als.getStore();
+    if (directPg && !fetchFn) {
+      try { return { daily: (await readTongDirect(q, cumDays, t)).daily, warn: '' }; }
+      catch (e) { if (e?.code !== '42P01') return { daily: null, warn: 'Chưa đọc được doanh thu tự động từ Kho Tổng (' + (e.message || e) + ')' }; }
+    }
+    try { return { daily: (await fetchTongCached(khoTongUrl, syncSecret, cumDays, fetchFn, { request: st?.request, waitUntil: st?.waitUntil }))?.daily || null, warn: '' }; }
+    catch (e) { return { daily: null, warn: 'Chưa đọc được doanh thu tự động từ Kho Tổng (' + (e.message || e) + ')' }; }
+  };
+
+  R('GET', '/api/cashbank', cbGuard(async ({ user, req, query }) => {
+    needCashBank(user);
+    const t = todayStr(), from = query.from ? date(query.from) : addDays(t, -29), to = query.to ? date(query.to) : t;
+    const ch = CB_CHANNELS.has(query.channel) ? query.channel : '';
+    const kd = CB_KINDS.has(query.kind) ? query.kind : '';
+    const rc = CB_RECS.has(query.reconciled) ? query.reconciled : '';
+    const [ids, mine] = await Promise.all([scopeIds(user, req, query), myBranches(user)]);
+    const allIds = mine.map(b => b.id);
+    const khoC = await loadKhoCum([...new Set([...ids, ...allIds])], t);
+    const list = inList(ids), allList = inList(allIds);
+    const conds = [`c.branch_id in (${list})`, 'c.date between ? and ?'], args = [from, to];
+    if (ch) { conds.push('c.channel = ?'); args.push(ch); }
+    if (kd) { conds.push('c.kind = ?'); args.push(kd); }
+    if (rc) { conds.push('c.reconciled = ?'); args.push(rc); }
+    const [mainAll, cbAllRows, rows, periodAgg, logs] = await Promise.all([
+      mainBalancesByBranch(q, allIds, t, khoC.daily),
+      q(`select branch_id, channel, coalesce(sum(case when kind = 'nap' then amount when kind = 'rut' then -amount else amount end), 0) v
+        from tc_cashbank where branch_id in (${allList}) and date <= ? ${SINCE('tc_cashbank')} group by branch_id, channel`, t),
+      q(`select c.*, b.name branch, u.name by_name, ru.name rec_by_name, uu.name upd_by_name
+        from tc_cashbank c left join tc_branches b on b.id = c.branch_id
+        left join tc_users u on u.id = c.user_id left join tc_users ru on ru.id = c.reconciled_by left join tc_users uu on uu.id = c.updated_by
+        where ${conds.join(' and ')} order by c.date desc, c.id desc limit 400`, ...args),
+      q(`select channel, kind, reconciled, coalesce(sum(amount), 0) amt, count(*)::int cnt
+        from tc_cashbank where branch_id in (${list}) and date between ? and ? ${SINCE('tc_cashbank')} group by channel, kind, reconciled`, from, to),
+      q(`select l.*, b.name branch, u.name by_name
+        from tc_cashbank_log l left join tc_branches b on b.id = l.branch_id left join tc_users u on u.id = l.user_id
+        where l.branch_id in (${list}) order by l.id desc limit 40`),
+    ]);
+    const cbMap = new Map(allIds.map(id => [id, { cash: 0, bank: 0 }]));
+    for (const r of cbAllRows) {
+      const m = cbMap.get(r.branch_id);
+      if (m) { if (r.channel === 'tienmat') m.cash = Number(r.v) || 0; else m.bank = Number(r.v) || 0; }
+    }
+    const by_branch = {};
+    for (const id of allIds) {
+      const mb = mainAll.get(id) || { cash: 0, bank: 0 }, cb = cbMap.get(id) || { cash: 0, bank: 0 };
+      by_branch[id] = { main_cash: mb.cash, main_bank: mb.bank, cb_cash: cb.cash, cb_bank: cb.bank, adj_cash: mb.cash + cb.cash, adj_bank: mb.bank + cb.bank };
+    }
+    let main_cash = 0, main_bank = 0, cb_delta_cash = 0, cb_delta_bank = 0;
+    for (const id of ids) {
+      const x = by_branch[id]; if (!x) continue;
+      main_cash += x.main_cash; main_bank += x.main_bank; cb_delta_cash += x.cb_cash; cb_delta_bank += x.cb_bank;
+    }
+    const summary = {
+      main_cash, main_bank, main_total: main_cash + main_bank,
+      cb_delta_cash, cb_delta_bank, cb_delta_total: cb_delta_cash + cb_delta_bank,
+      adj_cash: main_cash + cb_delta_cash, adj_bank: main_bank + cb_delta_bank, adj_total: main_cash + main_bank + cb_delta_cash + cb_delta_bank,
+      period_nap_cash: 0, period_rut_cash: 0, period_adj_cash: 0,
+      period_nap_bank: 0, period_rut_bank: 0, period_adj_bank: 0,
+      cnt_chua: 0, cnt_khop: 0, cnt_lech: 0,
+    };
+    for (const r of periodAgg) {
+      const a = Number(r.amt) || 0, c = Number(r.cnt) || 0, isCash = r.channel === 'tienmat';
+      if (r.kind === 'nap') { if (isCash) summary.period_nap_cash += a; else summary.period_nap_bank += a; }
+      else if (r.kind === 'rut') { if (isCash) summary.period_rut_cash += a; else summary.period_rut_bank += a; }
+      else { if (isCash) summary.period_adj_cash += a; else summary.period_adj_bank += a; }
+      if (r.reconciled === 'khop') summary.cnt_khop += c;
+      else if (r.reconciled === 'lech') summary.cnt_lech += c;
+      else summary.cnt_chua += c;
+    }
+    return {
+      from, to, kho_warn: khoC.warn, summary, by_branch,
+      rows: rows.map(r => ({ ...r, amount: Number(r.amount) || 0, delta: cbDeltaOf(r.kind, Number(r.amount) || 0) })),
+      log: logs.map(l => ({ ...l, old_amount: l.old_amount == null ? null : Number(l.old_amount), new_amount: l.new_amount == null ? null : Number(l.new_amount), diff: l.diff == null ? null : Number(l.diff) })),
+    };
+  }));
+
+  R('GET', '/api/cashbank/report', cbGuard(async ({ user, req, query }) => {
+    needCashBank(user);
+    const t = todayStr(), p = periodRange(['7', '30', '90', 'thang'].includes(query.period) ? query.period : '7', t);
+    const [ids, branches] = await Promise.all([scopeIds(user, req, query), activeBranches()]);
+    const br = branches.filter(b => ids.includes(b.id));
+    const khoC = await loadKhoCum(ids, t);
+    const list = inList(ids);
+    const [mainMap, cbCumRows, cbPerRows] = await Promise.all([
+      mainBalancesByBranch(q, ids, t, khoC.daily),
+      q(`select branch_id, channel, coalesce(sum(case when kind = 'nap' then amount when kind = 'rut' then -amount else amount end), 0) v
+        from tc_cashbank where branch_id in (${list}) and date <= ? ${SINCE('tc_cashbank')} group by branch_id, channel`, t),
+      q(`select branch_id, channel, kind, reconciled, coalesce(sum(amount), 0) amt, count(*)::int cnt
+        from tc_cashbank where branch_id in (${list}) and date between ? and ? ${SINCE('tc_cashbank')} group by branch_id, channel, kind, reconciled`, p.from, p.to),
+    ]);
+    const cumMap = new Map(ids.map(id => [id, { cash: 0, bank: 0 }]));
+    for (const r of cbCumRows) {
+      const m = cumMap.get(r.branch_id);
+      if (m) { if (r.channel === 'tienmat') m.cash = Number(r.v) || 0; else m.bank = Number(r.v) || 0; }
+    }
+    const cols = br.map(b => {
+      const mb = mainMap.get(b.id) || { cash: 0, bank: 0 }, cb = cumMap.get(b.id) || { cash: 0, bank: 0 };
+      const c = {
+        id: b.id, name: b.name,
+        main_cash: mb.cash, main_bank: mb.bank,
+        nap_cash: 0, rut_cash: 0, adj_cash_p: 0, cb_cash: cb.cash, adj_cash: mb.cash + cb.cash,
+        nap_bank: 0, rut_bank: 0, adj_bank_p: 0, cb_bank: cb.bank, adj_bank: mb.bank + cb.bank,
+        adj_total: mb.cash + cb.cash + mb.bank + cb.bank,
+        cnt_chua: 0, cnt_khop: 0, cnt_lech: 0,
+      };
+      for (const r of cbPerRows) {
+        if (r.branch_id !== b.id) continue;
+        const a = Number(r.amt) || 0, cnt = Number(r.cnt) || 0, isCash = r.channel === 'tienmat';
+        if (r.kind === 'nap') { if (isCash) c.nap_cash += a; else c.nap_bank += a; }
+        else if (r.kind === 'rut') { if (isCash) c.rut_cash += a; else c.rut_bank += a; }
+        else { if (isCash) c.adj_cash_p += a; else c.adj_bank_p += a; }
+        if (r.reconciled === 'khop') c.cnt_khop += cnt;
+        else if (r.reconciled === 'lech') c.cnt_lech += cnt;
+        else c.cnt_chua += cnt;
+      }
+      return c;
+    });
+    const sum = k => cols.reduce((s, x) => s + (x[k] || 0), 0);
+    const total = {
+      id: 0, name: 'Tổng',
+      main_cash: sum('main_cash'), main_bank: sum('main_bank'),
+      nap_cash: sum('nap_cash'), rut_cash: sum('rut_cash'), adj_cash_p: sum('adj_cash_p'), cb_cash: sum('cb_cash'), adj_cash: sum('adj_cash'),
+      nap_bank: sum('nap_bank'), rut_bank: sum('rut_bank'), adj_bank_p: sum('adj_bank_p'), cb_bank: sum('cb_bank'), adj_bank: sum('adj_bank'),
+      adj_total: sum('adj_total'),
+      cnt_chua: sum('cnt_chua'), cnt_khop: sum('cnt_khop'), cnt_lech: sum('cnt_lech'),
+    };
+    return { from: p.from, to: p.to, kho_warn: khoC.warn, cols, total };
+  }));
+
+  R('POST', '/api/cashbank', cbGuard(async ({ user, body }) => {
+    needCashBank(user);
+    const b = await pickCbBranch(user, body), d = await okDate(body.date, b), kind = String(body.kind || '');
+    const amount = money(body.amount, 'số tiền', 1), note = str(body.note, 'ghi chú', 300, false), at = now().toISOString();
+    if (kind === 'tm_sang_ck' || kind === 'ck_sang_tm') {
+      const fromCh = kind === 'tm_sang_ck' ? 'tienmat' : 'chuyenkhoan', toCh = kind === 'tm_sang_ck' ? 'chuyenkhoan' : 'tienmat';
+      const tag = kind === 'tm_sang_ck' ? '[Chuyển TM → CK]' : '[Chuyển CK → TM]';
+      const fullNote = (note ? `${tag} ${note}` : tag).slice(0, 300);
+      return await tx(async () => {
+        const id1 = Number((await run("insert into tc_cashbank (branch_id, date, channel, kind, amount, note, reconciled, user_id, created_at) values (?,?,?,?,?,?,'chua',?,?)", b, d, fromCh, 'rut', amount, fullNote, user.id, at)).lastInsertRowid);
+        const id2 = Number((await run("insert into tc_cashbank (branch_id, date, channel, kind, amount, note, reconciled, user_id, created_at) values (?,?,?,?,?,?,'chua',?,?)", b, d, toCh, 'nap', amount, fullNote, user.id, at)).lastInsertRowid);
+        return { id: id1, pair_id: id2 };
+      });
+    }
+    if (!['nap', 'rut'].includes(kind)) throw bad('Loại giao dịch không hợp lệ');
+    const ch = String(body.channel || ''); if (!CB_CHANNELS.has(ch)) throw bad('Hình thức phải là Tiền mặt hoặc Chuyển khoản');
+    return { id: Number((await run("insert into tc_cashbank (branch_id, date, channel, kind, amount, note, reconciled, user_id, created_at) values (?,?,?,?,?,?,'chua',?,?)", b, d, ch, kind, amount, note, user.id, at)).lastInsertRowid) };
+  }));
+
+  R('POST', '/api/cashbank/:id/adjust', cbGuard(async ({ user, params, body }) => {
+    needCashBank(user);
+    const id = int(params.id, 'mã phiếu', { min: 1 }), reason = str(body.reason, 'lý do điều chỉnh', 300, true);
+    const allowed = (await myBranches(user)).map(b => b.id);
+    return await tx(async () => {
+      const old = await q1('select * from tc_cashbank where id = ? for update', id);
+      if (!old) throw bad('Không tìm thấy phiếu', 404);
+      if (!allowed.includes(old.branch_id)) throw bad('Bạn không có quyền điều chỉnh phiếu chi nhánh này', 403);
+      const newDate = await okDate(body.date ?? old.date, old.branch_id);
+      const newCh = String(body.channel ?? old.channel); if (!CB_CHANNELS.has(newCh)) throw bad('Hình thức không hợp lệ');
+      const newKind = String(body.kind ?? old.kind); if (!CB_KINDS.has(newKind)) throw bad('Loại giao dịch không hợp lệ');
+      const newAmt = newKind === 'dieuchinh' ? signedMoney(body.amount, 'số tiền điều chỉnh') : money(body.amount, 'số tiền', 1);
+      if (newKind === 'dieuchinh' && newAmt === 0) throw bad('Số tiền điều chỉnh phải khác 0');
+      const newNote = str(body.note ?? old.note, 'ghi chú', 300, false), at = now().toISOString();
+      await run('update tc_cashbank set date = ?, channel = ?, kind = ?, amount = ?, note = ?, updated_at = ?, updated_by = ? where id = ?', newDate, newCh, newKind, newAmt, newNote, at, user.id, id);
+      const diff = cbDeltaOf(newKind, newAmt) - cbDeltaOf(old.kind, Number(old.amount) || 0);
+      await run(`insert into tc_cashbank_log (branch_id, entry_id, action, channel, at, user_id, old_date, new_date, old_kind, new_kind, old_amount, new_amount, diff, old_reconciled, new_reconciled, old_note, new_note, reason)
+        values (?, ?, 'edit', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+        old.branch_id, id, newCh, at, user.id, old.date, newDate, old.kind, newKind, Number(old.amount) || 0, newAmt, diff, old.reconciled, old.reconciled, old.note, newNote, reason);
+      return { ok: true };
+    });
+  }));
+
+  R('POST', '/api/cashbank/:id/reconcile', cbGuard(async ({ user, params, body }) => {
+    needCashBank(user);
+    const id = int(params.id, 'mã phiếu', { min: 1 }), status = String(body.status || '');
+    if (!CB_RECS.has(status)) throw bad('Trạng thái đối chiếu không hợp lệ');
+    const note = str(body.note, 'ghi chú đối chiếu', 300, false);
+    const allowed = (await myBranches(user)).map(b => b.id);
+    return await tx(async () => {
+      const old = await q1('select * from tc_cashbank where id = ? for update', id);
+      if (!old) throw bad('Không tìm thấy phiếu', 404);
+      if (!allowed.includes(old.branch_id)) throw bad('Bạn không có quyền đối chiếu phiếu chi nhánh này', 403);
+      const at = now().toISOString();
+      await run('update tc_cashbank set reconciled = ?, reconciled_by = ?, reconciled_at = ?, reconciled_note = ? where id = ?',
+        status, status === 'chua' ? null : user.id, status === 'chua' ? null : at, note, id);
+      await run(`insert into tc_cashbank_log (branch_id, entry_id, action, channel, at, user_id, old_date, new_date, old_kind, new_kind, old_amount, new_amount, diff, old_reconciled, new_reconciled, old_note, new_note, reason)
+        values (?, ?, 'reconcile_row', ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?, ?, ?, ?)`,
+        old.branch_id, id, old.channel, at, user.id, old.date, old.date, old.kind, old.kind, Number(old.amount) || 0, Number(old.amount) || 0, old.reconciled, status, old.reconciled_note, note, note || (status === 'khop' ? 'Xác nhận khớp' : status === 'lech' ? 'Đánh dấu lệch' : 'Chuyển về chưa đối chiếu'));
+      return { ok: true };
+    });
+  }));
+
+  R('POST', '/api/cashbank/:id/delete', cbGuard(async ({ user, params, body }) => {
+    needCashBank(user);
+    const id = int(params.id, 'mã phiếu', { min: 1 }), reason = str(body.reason, 'lý do xóa', 300, false);
+    const allowed = (await myBranches(user)).map(b => b.id);
+    return await tx(async () => {
+      const old = await q1('select * from tc_cashbank where id = ? for update', id);
+      if (!old) throw bad('Không tìm thấy phiếu', 404);
+      if (!allowed.includes(old.branch_id)) throw bad('Bạn không có quyền xóa phiếu chi nhánh này', 403);
+      const at = now().toISOString(), amt = Number(old.amount) || 0;
+      await run(`insert into tc_cashbank_log (branch_id, entry_id, action, channel, at, user_id, old_date, old_kind, old_amount, diff, old_reconciled, old_note, reason)
+        values (?, ?, 'delete', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+        old.branch_id, id, old.channel, at, user.id, old.date, old.kind, amt, -cbDeltaOf(old.kind, amt), old.reconciled, old.note, reason || 'Xóa phiếu');
+      await run('delete from tc_cashbank where id = ?', id);
+      return { ok: true };
+    });
+  }));
+
+  R('POST', '/api/cashbank/reconcile-balance', cbGuard(async ({ user, body }) => {
+    needCashBank(user);
+    const b = await pickCbBranch(user, body), t = todayStr(), d = await okDate(body.date || t, b);
+    const ch = String(body.channel || ''); if (!CB_CHANNELS.has(ch)) throw bad('Hình thức phải là Tiền mặt hoặc Chuyển khoản');
+    const actual = signedMoney(body.actual_balance, 'số tiền thực tế'), reason = str(body.reason, 'lý do điều chỉnh', 300, false);
+    const khoC = b === KHOTONG.id && ch === 'chuyenkhoan' ? await loadKhoCum([b], t) : { daily: null, warn: '' };
+    return await tx(async () => {
+      await q1('select 1 from tc_branches where id = ? for update', b);
+      const mainMap = await mainBalancesByBranch(q, [b], t, khoC.daily);
+      const mainBal = ch === 'tienmat' ? mainMap.get(b).cash : mainMap.get(b).bank;
+      const cbRow = await q1(`select coalesce(sum(case when kind = 'nap' then amount when kind = 'rut' then -amount else amount end), 0) v
+        from tc_cashbank where branch_id = ? and channel = ? and date <= ? ${SINCE('tc_cashbank')}`, b, ch, t);
+      const cbDelta = Number(cbRow?.v || 0), book = mainBal + cbDelta, diff = actual - book;
+      if (diff !== 0 && !reason) throw bad('Thiếu lý do điều chỉnh');
+      const at = now().toISOString();
+      let entryId = null;
+      if (diff !== 0) {
+        const entryNote = ('Đối chiếu số dư: ' + reason).slice(0, 300);
+        entryId = Number((await run(`insert into tc_cashbank (branch_id, date, channel, kind, amount, note, reconciled, reconciled_by, reconciled_at, reconciled_note, user_id, created_at)
+          values (?,?,?,?,?,?,'khop',?,?,'Tự động khớp khi kiểm quỹ',?,?)`, b, d, ch, 'dieuchinh', diff, entryNote, user.id, at, user.id, at)).lastInsertRowid);
+      }
+      await run(`insert into tc_cashbank_log (branch_id, entry_id, action, channel, at, user_id, new_date, new_kind, old_amount, new_amount, diff, new_reconciled, reason)
+        values (?, ?, 'reconcile_bal', ?, ?, ?, ?, ?, ?, ?, ?, 'khop', ?)`,
+        b, entryId, ch, at, user.id, d, diff === 0 ? null : 'dieuchinh', book, actual, diff, reason || 'Đối chiếu khớp số dư');
+      return { ok: true, main: mainBal, cb_delta: cbDelta, book, actual, diff, entry_id: entryId };
+    });
+  }));
 
   // ---------- nhận chi nhánh + tài khoản từ KẺNG BBQ TỔNG ----------
   async function sync(body) {

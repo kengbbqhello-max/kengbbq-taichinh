@@ -20,6 +20,16 @@ svg.bars{width:100%;height:auto;min-width:420px}
 .split{display:flex;height:14px;border-radius:99px;overflow:hidden;background:var(--fill);margin:8px 0 4px}
 .split i{display:block;height:100%}
 .tabs{margin-bottom:14px;max-width:100%;overflow-x:auto}
+.tabs button{white-space:nowrap}
+input.smny{text-align:right;font-weight:700}
+.row-act{display:inline-flex;gap:6px;align-items:center;flex-wrap:nowrap}
+td .icon-btn.act-ok{color:#2f6b3a;background:#e7f4e4;border-color:rgba(47,107,58,.35)}
+td .icon-btn.act-ok:hover{background:#d7ecd2;border-color:rgba(47,107,58,.6)}
+td .icon-btn.act-edit{color:#173f73;background:#e3eefa;border-color:rgba(31,78,140,.35)}
+td .icon-btn.act-edit:hover{background:#cfe2f8;border-color:rgba(31,78,140,.6)}
+.cb-preview{margin-top:12px;padding:12px 14px;border-radius:14px;background:var(--fill);display:grid;gap:6px;font-size:.92rem}
+.cb-preview > div{display:flex;justify-content:space-between;align-items:center;gap:12px}
+.cb-preview .cb-diff{padding-top:8px;margin-top:4px;border-top:1px solid var(--line);font-weight:700}
 @media (max-width:700px){.page-head > .row{flex:1 1 100% !important;width:100%}.page-head > .row > *{flex:1 1 0}}
 .quick{display:flex;gap:10px;flex-wrap:wrap;margin-bottom:14px}.quick button{flex:1 1 170px;padding:14px 16px;font-size:1rem}
 .report-tbl td:first-child{white-space:normal;min-width:140px;max-width:240px}
