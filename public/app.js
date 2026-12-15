@@ -404,9 +404,10 @@ const cellHtml = (x, kind) => kind === 'pct' ? pc(x) : v(x);
 const table = (m, extra = '') => `<div class="table-wrap report-tbl"><table><thead><tr><th></th>${m.cols.map(c => `<th class="num">${esc(c.name)}</th>`).join('')}</tr></thead><tbody>${m.rows.map(r => `<tr class="${r.kind === 'sum' ? 'sum' : r.kind === 'sub' ? 'sub' : ''}"><td>${esc(r.label)}</td>${r.vals.map(x => `<td class="num">${cellHtml(x, r.kind)}</td>`).join('')}</tr>`).join('')}${extra}</tbody></table></div>`;
 
 async function fetchCbReport(signal) {
-  const br = localStorage.getItem('nv-branch') || '', memKey = `${me.user.id}:${br}:${per}`, hit = cbReportMem.get(memKey);
+  const rng = cbRange(), qs = new URLSearchParams(rng.mode === 'all' ? { mode: 'all' } : { from: rng.from, to: rng.to }).toString();
+  const br = localStorage.getItem('nv-branch') || '', memKey = `${me.user.id}:${br}:${qs}`, hit = cbReportMem.get(memKey);
   if (hit && Date.now() - hit.at < 30_000) return hit.data;
-  const data = await api('/api/cashbank/report?period=' + per, { signal });
+  const data = await api('/api/cashbank/report?' + qs, { signal });
   cbReportMem.set(memKey, { at: Date.now(), data });
   return data;
 }
@@ -426,13 +427,18 @@ const baoCao = (el, signal) => {
 function paintBaoCao(el, r, cbR = null, cbLoading = false) {
   const tabs = reportTabs();
   if (!tabs[tab]) tab = 'kqkd';
-  const cbOk = tab === 'tienmatck' && cbR && !cbR.error;
-  const m = tab === 'tienmatck' ? null : matrix(tab, r), t = r.total, a = r.assets;
+  const isCbTab = tab === 'tienmatck', cbOk = isCbTab && cbR && !cbR.error;
+  const m = isCbTab ? null : matrix(tab, r), t = r.total, a = r.assets;
+  const cbRng = cbRange();
+  const cbPerSel = `<select id="cbPer" aria-label="Kỳ lọc">${CB_PERIODS.map(([k, l]) => `<option value="${k}" ${k === cbFl.period ? 'selected' : ''}>${l}</option>`).join('')}</select>`;
+  const cbSub = cbR && !cbR.error
+    ? (cbR.mode === 'all' ? `Lũy kế đến ${dmyFull(cbR.to)}` : (cbR.from === cbR.to ? dmyFull(cbR.to) : `${dmyFull(cbR.from)} đến ${dmyFull(cbR.to)}`))
+    : (cbRng.mode === 'all' ? `Lũy kế đến ${dmyFull(today())}` : (cbRng.from === cbRng.to ? dmyFull(cbRng.to) : `${dmyFull(cbRng.from)} đến ${dmyFull(cbRng.to)}`));
   const body = tab === 'kqkd' ? `<div class="card"><h2>${gi('table')} Báo cáo kết quả kinh doanh</h2><p class="muted" style="margin-top:-4px">Doanh thu − giá vốn = lãi gộp; lãi gộp − chi phí vận hành = lãi ròng. Giá vốn tự lấy từ kiểm kho (xuất dùng + hàng hủy đã duyệt).</p>${table(m)}
       <p class="muted" style="margin:10px 0 0">Mua hàng nhập kho trong kỳ: <b>${vnd(t.purchases)}</b>. Khoản này không cộng vào chi phí vì đã tính vào giá vốn khi hàng được xuất dùng.</p></div>`
     : tab === 'dongtien' ? `<div class="card"><h2>${gi('cash')} Báo cáo dòng tiền</h2><p class="muted" style="margin-top:-4px">Theo ngày thực thu, thực chi. Tách tiền mặt, ngân hàng và tài khoản chi tiêu.</p>${table(m)}
       <ul class="list" style="margin-top:12px"><li><div><b>Đã nạp vào TK chi tiêu trong kỳ</b><div class="muted">trừ ngân hàng của quán, ghi là chi phí mua hàng</div></div><b>${vnd(r.fund.nap_period)}</b></li><li><div><b>Số dư TK chi tiêu hiện tại</b></div><b>${vnd(r.fund.balance)}</b></li></ul></div>`
-    : tab === 'tienmatck' ? `<div class="card"><h2>${gi('wallet')} Tiền mặt & Chuyển khoản</h2>
+    : isCbTab ? `<div class="card"><h2>${gi('wallet')} Tiền mặt & Chuyển khoản</h2>
       ${cbLoading ? '<p class="muted">Đang tải…</p>' : cbR?.error ? `<div class="notice bad">${ic('alert')} ${esc(cbR.error)}</div>` : `${cbR?.kho_warn ? `<div class="notice bad">${ic('alert')} ${esc(cbR.kho_warn)}</div>` : ''}${cbReportTable(cbR)}`}</div>`
     : `<div class="card"><h2>${gi('box')} Trị giá tồn kho (tự động theo kiểm kho chi nhánh)</h2>${table(m)}</div>
       ${r.debts ? `<div class="card"><h2>${gi('receipt')} Công nợ Kho Tổng (hiện tại, theo Kho Tổng)</h2><ul class="list"><li><div><b>Phải thu</b><div class="muted">khách còn nợ Kho</div></div><b>${vnd(r.debts.receivable)}</b></li><li><div><b>Phải trả</b><div class="muted">Kho còn nợ nhà cung cấp</div></div><b>${vnd(r.debts.payable)}</b></li><li class="sum"><div><b>Chênh lệch (phải thu − phải trả)</b></div><b>${v(r.debts.receivable - r.debts.payable)}</b></li></ul><p class="muted" style="margin:10px 0 0">Công nợ chưa cộng vào tổng tài sản bên dưới.</p></div>` : ''}
@@ -442,24 +448,41 @@ function paintBaoCao(el, r, cbR = null, cbLoading = false) {
         ${a.fund != null ? `<li><div><b>Tài khoản chi tiêu</b></div><b>${v(a.fund)}</b></li>` : ''}<li><div><b>Hàng tồn kho</b><div class="muted">theo giá nhập</div></div><b>${v(a.stock)}</b></li>
         <li class="sum"><div><b>Tổng tài sản ghi nhận</b></div><b>${a.stock == null ? '<span class="muted">Chưa có</span>' : vnd(a.cash + a.bank + (a.fund || 0) + a.stock)}</b></li></ul>
         ${r.debts ? '<p class="muted" style="margin:10px 0 0">Tiền bán hàng của Kho Tổng tính hoàn toàn là chuyển khoản, cộng vào tiền ngân hàng từ ngày bắt đầu ghi sổ của Kho (Kho Tổng chỉ cho xem tối đa 90 ngày gần nhất).</p>' : ''}</div>`;
-  el.innerHTML = `<div class="page-head"><div><h1>Báo cáo tài chính</h1><div class="upd">${dmyFull(r.from)} đến ${dmyFull(r.to)}</div></div><div class="row" style="flex:0 0 auto">${perSelect()}<button id="xl" ${!(m || cbOk) ? 'disabled' : ''}>${ic('save')} Xuất Excel</button></div></div>
-    ${!r.kho_ok ? `<div class="notice bad">${ic('alert')} ${esc(r.kho_error)}. Các dòng cần kiểm kho hiện "Chưa có".</div>` : ''}
-    ${r.adjustments.length ? `<div class="card"><h2>${gi('alert')} Điều chỉnh số dư đầu kỳ</h2>${logHtml(r.adjustments)}</div>` : ''}
+  el.innerHTML = `<div class="page-head"><div><h1>Báo cáo tài chính</h1><div class="upd">${isCbTab ? cbSub : `${dmyFull(r.from)} đến ${dmyFull(r.to)}`}</div></div><div class="row" style="flex:0 0 auto">${isCbTab ? cbPerSel : perSelect()}<button id="xl" ${!(m || cbOk) ? 'disabled' : ''}>${ic('save')} Xuất Excel</button></div></div>
+    ${isCbTab && cbFl.period === 'custom' ? `<div class="cb-dates"><label>Từ <input id="ff" type="date" value="${cbRng.from}" max="${today()}"></label><label>Đến <input id="ft" type="date" value="${cbRng.to}" max="${today()}"></label></div>` : ''}
+    ${!isCbTab && !r.kho_ok ? `<div class="notice bad">${ic('alert')} ${esc(r.kho_error)}. Các dòng cần kiểm kho hiện "Chưa có".</div>` : ''}
+    ${!isCbTab && r.adjustments.length ? `<div class="card"><h2>${gi('alert')} Điều chỉnh số dư đầu kỳ</h2>${logHtml(r.adjustments)}</div>` : ''}
     <div class="tabs">${Object.entries(tabs).map(([k, l]) => `<button data-t="${k}" class="${k === tab ? 'on' : ''}">${l}</button>`).join('')}</div>${body}`;
-  bindPer(el, () => baoCao(el));
+  const reloadCb = async () => {
+    const seq = painting;
+    paintBaoCao(el, r, null, true);
+    try { const data = await fetchCbReport(); if (seq === painting && tab === 'tienmatck') paintBaoCao(el, r, data, false); }
+    catch (e) { if (seq === painting && tab === 'tienmatck') paintBaoCao(el, r, { error: e.message || 'Không tải được dữ liệu' }, false); }
+  };
+  if (isCbTab) {
+    $('#cbPer', el).onchange = e => {
+      cbFl.period = e.target.value;
+      localStorage.setItem('tc-cb-period', cbFl.period);
+      if (cbFl.period === 'custom' && (!cbFl.from || !cbFl.to)) { cbFl.from = addDays(today(), -6); cbFl.to = today(); }
+      reloadCb();
+    };
+    if ($('#ff', el)) {
+      $('#ff', el).onchange = e => { if (!e.target.value) return; cbFl.from = e.target.value; if (cbFl.from > cbFl.to) cbFl.to = cbFl.from; reloadCb(); };
+      $('#ft', el).onchange = e => { if (!e.target.value) return; cbFl.to = e.target.value; if (cbFl.to < cbFl.from) cbFl.from = cbFl.to; reloadCb(); };
+    }
+  } else {
+    bindPer(el, () => baoCao(el));
+  }
   $$('[data-t]', el).forEach(b => b.onclick = async () => {
     tab = b.dataset.t;
-    if (tab === 'tienmatck' && canCb()) {
-      const seq = painting;
-      paintBaoCao(el, r, null, true);
-      try { const data = await fetchCbReport(); if (seq === painting && tab === 'tienmatck') paintBaoCao(el, r, data, false); }
-      catch (e) { if (seq === painting && tab === 'tienmatck') paintBaoCao(el, r, { error: e.message || 'Không tải được dữ liệu' }, false); }
-    } else {
-      paintBaoCao(el, r, null, false);
-    }
+    if (tab === 'tienmatck' && canCb()) await reloadCb();
+    else paintBaoCao(el, r, null, false);
   });
   $('#xl', el).onclick = () => {
-    if (cbOk) return xlsx(`bao-cao-tienmatck-${cbR.from}_${cbR.to}.xlsx`, [cbExcelSheet(cbR)]);
+    if (cbOk) {
+      const suf = cbR.mode === 'all' ? `luy-ke-${cbR.to}` : (cbR.from === cbR.to ? cbR.to : `${cbR.from}_${cbR.to}`);
+      return xlsx(`bao-cao-tienmatck-${suf}.xlsx`, [cbExcelSheet(cbR)]);
+    }
     if (m) xlsx(`bao-cao-${tab}-${r.from}_${r.to}.xlsx`, [sheet(tabs[tab].slice(0, 30), [['Chỉ tiêu', 'text'], ...m.cols.map(c => [c.name, 'money'])], m.rows.map(x => [x.label, ...x.vals.map(n => n ?? '')]))]);
   };
 }

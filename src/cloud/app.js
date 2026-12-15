@@ -419,27 +419,48 @@ export function createApp({ demo = false, syncSecret = '', khoUrl = 'https://ken
 
   R('GET', '/api/cashbank/report', cbGuard(async ({ user, req, query }) => {
     needCashBank(user);
-    const t = todayStr(), p = periodRange(['7', '30', '90', 'thang'].includes(query.period) ? query.period : '7', t);
+    const t = todayStr(), isAll = query.mode === 'all';
+    let from = '', to = t;
+    if (!isAll) {
+      if (query.from || query.to) {
+        from = query.from ? date(query.from) : addDays(t, -6);
+        to = query.to ? date(query.to) : t;
+        if (from > to) [from, to] = [to, from];
+      } else {
+        const p = periodRange(['7', '30', '90', 'thang'].includes(query.period) ? query.period : '7', t);
+        from = p.from; to = p.to;
+      }
+    }
     const [ids, branches] = await Promise.all([scopeIds(user, req, query), activeBranches()]);
     const br = branches.filter(b => ids.includes(b.id));
     const khoC = await loadKhoCum(ids, t);
     const list = inList(ids);
-    const [revPerRows, expPerRows, openRows, cbPerRows] = await Promise.all([
-      q(`select branch_id, coalesce(sum(cash), 0) rc, coalesce(sum(transfer), 0) rb from tc_revenue where branch_id in (${list}) and date between ? and ? ${SINCE('tc_revenue')} group by branch_id`, p.from, p.to),
-      q(`select branch_id, method, coalesce(sum(amount), 0) v from tc_expenses where branch_id in (${list}) and method in ('tienmat', 'chuyenkhoan') and date between ? and ? ${SINCE('tc_expenses')} group by branch_id, method`, p.from, p.to),
-      q(`select branch_id, start_date from tc_opening where branch_id in (${list})`),
-      q(`select branch_id, channel, kind, reconciled, coalesce(sum(amount), 0) amt, count(*)::int cnt
-        from tc_cashbank where branch_id in (${list}) and date between ? and ? ${SINCE('tc_cashbank')} group by branch_id, channel, kind, reconciled`, p.from, p.to),
-    ]);
-    const mainMap = new Map(ids.map(id => [id, { cash: 0, bank: 0 }]));
-    const stMap = new Map(openRows.map(o => [o.branch_id, o.start_date || '']));
-    for (const r of revPerRows) { const m = mainMap.get(r.branch_id); if (m) { m.cash += Number(r.rc) || 0; m.bank += Number(r.rb) || 0; } }
-    for (const r of expPerRows) { const m = mainMap.get(r.branch_id); if (m) { if (r.method === 'tienmat') m.cash -= Number(r.v) || 0; else m.bank -= Number(r.v) || 0; } }
-    if (khoC.daily && mainMap.has(KHOTONG.id)) {
-      const kst = stMap.get(KHOTONG.id) || '';
-      let auto = 0;
-      for (const [d, x] of khoC.daily) if (d >= p.from && d <= p.to && d >= kst) auto += Math.round(x || 0);
-      mainMap.get(KHOTONG.id).bank += auto;
+    let mainMap, cbPerRows;
+    if (isAll) {
+      [mainMap, cbPerRows] = await Promise.all([
+        mainBalancesByBranch(q, ids, t, khoC.daily),
+        q(`select branch_id, channel, kind, reconciled, coalesce(sum(amount), 0) amt, count(*)::int cnt
+          from tc_cashbank where branch_id in (${list}) and date <= ? ${SINCE('tc_cashbank')} group by branch_id, channel, kind, reconciled`, to),
+      ]);
+    } else {
+      const [revPerRows, expPerRows, openRows, cbRows] = await Promise.all([
+        q(`select branch_id, coalesce(sum(cash), 0) rc, coalesce(sum(transfer), 0) rb from tc_revenue where branch_id in (${list}) and date between ? and ? ${SINCE('tc_revenue')} group by branch_id`, from, to),
+        q(`select branch_id, method, coalesce(sum(amount), 0) v from tc_expenses where branch_id in (${list}) and method in ('tienmat', 'chuyenkhoan') and date between ? and ? ${SINCE('tc_expenses')} group by branch_id, method`, from, to),
+        q(`select branch_id, start_date from tc_opening where branch_id in (${list})`),
+        q(`select branch_id, channel, kind, reconciled, coalesce(sum(amount), 0) amt, count(*)::int cnt
+          from tc_cashbank where branch_id in (${list}) and date between ? and ? ${SINCE('tc_cashbank')} group by branch_id, channel, kind, reconciled`, from, to),
+      ]);
+      cbPerRows = cbRows;
+      mainMap = new Map(ids.map(id => [id, { cash: 0, bank: 0 }]));
+      const stMap = new Map(openRows.map(o => [o.branch_id, o.start_date || '']));
+      for (const r of revPerRows) { const m = mainMap.get(r.branch_id); if (m) { m.cash += Number(r.rc) || 0; m.bank += Number(r.rb) || 0; } }
+      for (const r of expPerRows) { const m = mainMap.get(r.branch_id); if (m) { if (r.method === 'tienmat') m.cash -= Number(r.v) || 0; else m.bank -= Number(r.v) || 0; } }
+      if (khoC.daily && mainMap.has(KHOTONG.id)) {
+        const kst = stMap.get(KHOTONG.id) || '';
+        let auto = 0;
+        for (const [d, x] of khoC.daily) if (d >= from && d <= to && d >= kst) auto += Math.round(x || 0);
+        mainMap.get(KHOTONG.id).bank += auto;
+      }
     }
     const cols = br.map(b => {
       const mb = mainMap.get(b.id) || { cash: 0, bank: 0 };
@@ -478,7 +499,7 @@ export function createApp({ demo = false, syncSecret = '', khoUrl = 'https://ken
       cb_total: sum('cb_total'), adj_total: sum('adj_total'),
       cnt_chua: sum('cnt_chua'), cnt_khop: sum('cnt_khop'), cnt_lech: sum('cnt_lech'),
     };
-    return { from: p.from, to: p.to, kho_warn: khoC.warn, cols, total };
+    return { mode: isAll ? 'all' : 'range', from, to, kho_warn: khoC.warn, cols, total };
   }));
 
   R('POST', '/api/cashbank', cbGuard(async ({ user, body }) => {

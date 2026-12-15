@@ -328,6 +328,22 @@ test('Bộ lọc ngày: tính ròng đúng theo from..to trên cả /api/cashban
     assert.equal(rep30.cols[0].adj_cash, 5200000);
     assert.equal(rep30.cols[0].main_bank, 2500000);
     assert.equal(rep30.cols[0].adj_bank, 3300000);
+
+    // Tab 4 Báo cáo hỗ trợ mode=all (Lũy kế) và from..to (Hôm nay / Tùy chọn ngày)
+    const repAll = (await admin('GET', '/api/cashbank/report?mode=all')).data;
+    assert.equal(repAll.mode, 'all');
+    assert.equal(repAll.from, '');
+    assert.equal(repAll.cols[0].main_cash, 6000000);
+    assert.equal(repAll.cols[0].adj_cash, 5200000);
+    assert.equal(repAll.cols[0].adj_bank, 3300000);
+
+    const repToday = (await admin('GET', `/api/cashbank/report?from=${d0}&to=${d0}`)).data;
+    assert.equal(repToday.mode, 'range');
+    assert.equal(repToday.from, d0);
+    assert.equal(repToday.to, d0);
+    assert.equal(repToday.cols[0].main_cash, 2000000);
+    assert.equal(repToday.cols[0].adj_cash, 2200000);
+    assert.equal(repToday.cols[0].adj_bank, 2300000);
   } finally { s.close(); }
 });
 
