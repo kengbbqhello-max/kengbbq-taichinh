@@ -283,7 +283,7 @@ async function tienMatCk(el, signal) {
   if (cbFl.channel) qs.set('channel', cbFl.channel);
   if (cbFl.kind) qs.set('kind', cbFl.kind);
   const d = await api('/api/cashbank?' + qs.toString(), { signal }), s = d.summary;
-  const pM = splitPct(s.main_cash, s.main_bank), pS = splitPct(s.adj_cash, s.adj_bank);
+  const pM = splitPct(s.period_main_cash, s.period_main_bank), pS = splitPct(s.period_adj_cash_bal, s.period_adj_bank_bal);
   const swapTot = s.period_swap_total ?? ((s.period_nap_cash || 0) + (s.period_nap_bank || 0)), adjTot = (s.period_adj_cash || 0) + (s.period_adj_bank || 0);
   const logList = d.log.filter(l => l.action !== 'reconcile_row');
   const kindCls = k => k === 'nap' ? 'ok' : k === 'rut' ? 'bad' : 'warn';
@@ -296,23 +296,23 @@ async function tienMatCk(el, signal) {
         <div class="cb-head"><h2>${gi('cash')} Doanh thu</h2><span class="muted">TM ${pM}% · CK ${100 - pM}%</span></div>
         <div class="split"><i style="width:${pM}%;background:#6fa8e0"></i><i style="width:${100 - pM}%;background:#12315f"></i></div>
         <ul class="list">
-          <li><div><b>Tiền mặt</b></div><b>${v(s.main_cash)}</b></li>
-          <li><div><b>Chuyển khoản</b></div><b>${v(s.main_bank)}</b></li>
+          <li><div><b>Tiền mặt</b></div><b>${v(s.period_main_cash)}</b></li>
+          <li><div><b>Chuyển khoản</b></div><b>${v(s.period_main_bank)}</b></li>
           <li><div class="muted">Thu (TM / CK)</div><span>${vnd(s.main_rev_cash)} / ${vnd(s.main_rev_bank)}</span></li>
           <li><div class="muted">Chi (TM / CK)</div><span>${vnd(s.main_out_cash)} / ${vnd(s.main_out_bank)}</span></li>
           <li><div class="muted">Chi từ TK chi tiêu</div><span>${vnd(s.main_out_fund)}</span></li>
-          <li class="sum"><div><b>Tổng cộng</b></div><b>${v(s.main_total)}</b></li>
+          <li class="sum"><div><b>Tổng cộng</b></div><b>${v(s.period_main_total)}</b></li>
         </ul>
       </div>
       <div class="card cb-actual">
         <div class="cb-head"><h2>${gi('wallet')} Thực tế</h2><span class="muted">TM ${pS}% · CK ${100 - pS}%</span></div>
         <div class="split"><i style="width:${pS}%;background:#6fa8e0"></i><i style="width:${100 - pS}%;background:#12315f"></i></div>
         <ul class="list">
-          <li><div><b>Tiền mặt</b></div><b>${v(s.adj_cash)}${diffTag(s.cb_delta_cash)}</b></li>
-          <li><div><b>Chuyển khoản</b></div><b>${v(s.adj_bank)}${diffTag(s.cb_delta_bank)}</b></li>
+          <li><div><b>Tiền mặt</b></div><b>${v(s.period_adj_cash_bal)}${diffTag(s.period_cb_cash)}</b></li>
+          <li><div><b>Chuyển khoản</b></div><b>${v(s.period_adj_bank_bal)}${diffTag(s.period_cb_bank)}</b></li>
           <li><div class="muted">Chuyển TM ↔ CK</div><span>${vnd(swapTot)}</span></li>
           <li><div class="muted">Điều chỉnh</div><span>${svnd(adjTot)}</span></li>
-          <li class="sum"><div><b>Tổng cộng</b></div><b>${v(s.adj_total)}${diffTag(s.cb_delta_total)}</b></li>
+          <li class="sum"><div><b>Tổng cộng</b></div><b>${v(s.period_adj_total)}${diffTag(s.period_cb_total)}</b></li>
         </ul>
       </div>
     </div>
@@ -337,8 +337,8 @@ async function tienMatCk(el, signal) {
     again();
   };
   if ($('#ff', el)) {
-    $('#ff', el).onchange = e => { cbFl.from = e.target.value || cbFl.from; again(); };
-    $('#ft', el).onchange = e => { cbFl.to = e.target.value || cbFl.to; again(); };
+    $('#ff', el).onchange = e => { if (!e.target.value) return; cbFl.from = e.target.value; if (cbFl.from > cbFl.to) cbFl.to = cbFl.from; again(); };
+    $('#ft', el).onchange = e => { if (!e.target.value) return; cbFl.to = e.target.value; if (cbFl.to < cbFl.from) cbFl.from = cbFl.to; again(); };
   }
   $('#btnSwapCb', el).onclick = () => openCbSwap(again);
   $('#btnAdjBal', el).onclick = () => openCbAdjustBal(d, again);

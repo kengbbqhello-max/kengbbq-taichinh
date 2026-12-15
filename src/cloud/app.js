@@ -315,7 +315,9 @@ export function createApp({ demo = false, syncSecret = '', khoUrl = 'https://ken
 
   R('GET', '/api/cashbank', cbGuard(async ({ user, req, query }) => {
     needCashBank(user);
-    const t = todayStr(), from = query.from ? date(query.from) : addDays(t, -29), to = query.to ? date(query.to) : t;
+    const t = todayStr();
+    let from = query.from ? date(query.from) : addDays(t, -29), to = query.to ? date(query.to) : t;
+    if (from > to) [from, to] = [to, from];
     const ch = CB_CHANNELS.has(query.channel) ? query.channel : '';
     const kd = query.kind === 'chuyen' ? 'chuyen' : (CB_KINDS.has(query.kind) ? query.kind : '');
     const rc = CB_RECS.has(query.reconciled) ? query.reconciled : '';
@@ -379,6 +381,9 @@ export function createApp({ demo = false, syncSecret = '', khoUrl = 'https://ken
       period_nap_cash: 0, period_rut_cash: 0, period_adj_cash: 0,
       period_nap_bank: 0, period_rut_bank: 0, period_adj_bank: 0,
       period_swap_total: 0,
+      period_main_cash: 0, period_main_bank: 0, period_main_total: 0,
+      period_cb_cash: 0, period_cb_bank: 0, period_cb_total: 0,
+      period_adj_cash_bal: 0, period_adj_bank_bal: 0, period_adj_total: 0,
       cnt_chua: 0, cnt_khop: 0, cnt_lech: 0,
     };
     for (const r of periodAgg) {
@@ -391,6 +396,15 @@ export function createApp({ demo = false, syncSecret = '', khoUrl = 'https://ken
       else summary.cnt_chua += c;
     }
     summary.period_swap_total = summary.period_nap_cash + summary.period_nap_bank;
+    summary.period_main_cash = summary.main_rev_cash - summary.main_out_cash;
+    summary.period_main_bank = summary.main_rev_bank - summary.main_out_bank;
+    summary.period_main_total = summary.period_main_cash + summary.period_main_bank;
+    summary.period_cb_cash = summary.period_nap_cash - summary.period_rut_cash + summary.period_adj_cash;
+    summary.period_cb_bank = summary.period_nap_bank - summary.period_rut_bank + summary.period_adj_bank;
+    summary.period_cb_total = summary.period_cb_cash + summary.period_cb_bank;
+    summary.period_adj_cash_bal = summary.period_main_cash + summary.period_cb_cash;
+    summary.period_adj_bank_bal = summary.period_main_bank + summary.period_cb_bank;
+    summary.period_adj_total = summary.period_adj_cash_bal + summary.period_adj_bank_bal;
     return {
       from, to, kho_warn: khoC.warn, summary, by_branch,
       rows: rows.map(r => ({ ...r, amount: Number(r.amount) || 0, delta: cbDeltaOf(r.kind, Number(r.amount) || 0) })),
@@ -405,26 +419,31 @@ export function createApp({ demo = false, syncSecret = '', khoUrl = 'https://ken
     const br = branches.filter(b => ids.includes(b.id));
     const khoC = await loadKhoCum(ids, t);
     const list = inList(ids);
-    const [mainMap, cbCumRows, cbPerRows] = await Promise.all([
-      mainBalancesByBranch(q, ids, t, khoC.daily),
-      q(`select branch_id, channel, coalesce(sum(case when kind = 'nap' then amount when kind = 'rut' then -amount else amount end), 0) v
-        from tc_cashbank where branch_id in (${list}) and date <= ? ${SINCE('tc_cashbank')} group by branch_id, channel`, t),
+    const [revPerRows, expPerRows, openRows, cbPerRows] = await Promise.all([
+      q(`select branch_id, coalesce(sum(cash), 0) rc, coalesce(sum(transfer), 0) rb from tc_revenue where branch_id in (${list}) and date between ? and ? ${SINCE('tc_revenue')} group by branch_id`, p.from, p.to),
+      q(`select branch_id, method, coalesce(sum(amount), 0) v from tc_expenses where branch_id in (${list}) and method in ('tienmat', 'chuyenkhoan') and date between ? and ? ${SINCE('tc_expenses')} group by branch_id, method`, p.from, p.to),
+      q(`select branch_id, start_date from tc_opening where branch_id in (${list})`),
       q(`select branch_id, channel, kind, reconciled, coalesce(sum(amount), 0) amt, count(*)::int cnt
         from tc_cashbank where branch_id in (${list}) and date between ? and ? ${SINCE('tc_cashbank')} group by branch_id, channel, kind, reconciled`, p.from, p.to),
     ]);
-    const cumMap = new Map(ids.map(id => [id, { cash: 0, bank: 0 }]));
-    for (const r of cbCumRows) {
-      const m = cumMap.get(r.branch_id);
-      if (m) { if (r.channel === 'tienmat') m.cash = Number(r.v) || 0; else m.bank = Number(r.v) || 0; }
+    const mainMap = new Map(ids.map(id => [id, { cash: 0, bank: 0 }]));
+    const stMap = new Map(openRows.map(o => [o.branch_id, o.start_date || '']));
+    for (const r of revPerRows) { const m = mainMap.get(r.branch_id); if (m) { m.cash += Number(r.rc) || 0; m.bank += Number(r.rb) || 0; } }
+    for (const r of expPerRows) { const m = mainMap.get(r.branch_id); if (m) { if (r.method === 'tienmat') m.cash -= Number(r.v) || 0; else m.bank -= Number(r.v) || 0; } }
+    if (khoC.daily && mainMap.has(KHOTONG.id)) {
+      const kst = stMap.get(KHOTONG.id) || '';
+      let auto = 0;
+      for (const [d, x] of khoC.daily) if (d >= p.from && d <= p.to && d >= kst) auto += Math.round(x || 0);
+      mainMap.get(KHOTONG.id).bank += auto;
     }
     const cols = br.map(b => {
-      const mb = mainMap.get(b.id) || { cash: 0, bank: 0 }, cb = cumMap.get(b.id) || { cash: 0, bank: 0 };
+      const mb = mainMap.get(b.id) || { cash: 0, bank: 0 };
       const c = {
         id: b.id, name: b.name,
         main_cash: mb.cash, main_bank: mb.bank, main_total: mb.cash + mb.bank,
-        nap_cash: 0, rut_cash: 0, adj_cash_p: 0, cb_cash: cb.cash, adj_cash: mb.cash + cb.cash,
-        nap_bank: 0, rut_bank: 0, adj_bank_p: 0, cb_bank: cb.bank, adj_bank: mb.bank + cb.bank,
-        cb_total: cb.cash + cb.bank, adj_total: mb.cash + cb.cash + mb.bank + cb.bank,
+        nap_cash: 0, rut_cash: 0, adj_cash_p: 0, cb_cash: 0, adj_cash: mb.cash,
+        nap_bank: 0, rut_bank: 0, adj_bank_p: 0, cb_bank: 0, adj_bank: mb.bank,
+        cb_total: 0, adj_total: mb.cash + mb.bank,
         cnt_chua: 0, cnt_khop: 0, cnt_lech: 0,
       };
       for (const r of cbPerRows) {
@@ -437,6 +456,12 @@ export function createApp({ demo = false, syncSecret = '', khoUrl = 'https://ken
         else if (r.reconciled === 'lech') c.cnt_lech += cnt;
         else c.cnt_chua += cnt;
       }
+      c.cb_cash = c.nap_cash - c.rut_cash + c.adj_cash_p;
+      c.cb_bank = c.nap_bank - c.rut_bank + c.adj_bank_p;
+      c.cb_total = c.cb_cash + c.cb_bank;
+      c.adj_cash = c.main_cash + c.cb_cash;
+      c.adj_bank = c.main_bank + c.cb_bank;
+      c.adj_total = c.adj_cash + c.adj_bank;
       return c;
     });
     const sum = k => cols.reduce((s, x) => s + (x[k] || 0), 0);

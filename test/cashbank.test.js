@@ -258,6 +258,65 @@ test('Chặn Nạp/Rút đơn lẻ (400), chỉ nhận Chuyển TM↔CK & Điề
   } finally { s.close(); }
 });
 
+test('Bộ lọc ngày: tính ròng đúng theo from..to trên cả /api/cashbank và /api/cashbank/report, tự đảo khi from > to', async () => {
+  const s = await boot();
+  try {
+    const admin = await s.as('admin', 1);
+    const ql1 = await s.as('ql1');
+    const d10 = vnDay(-10), d1 = yesterday(), d0 = today();
+
+    // 10 ngày trước (ngoài kỳ 7 ngày, trong kỳ 30 ngày): Thu TM 5tr, Chi TM 1tr -> ròng TM 4tr; chuyển TM->CK 1tr
+    assert.equal((await ql1('POST', '/api/revenue', { date: d10, cash: 5000000, transfer: 0 })).status, 200);
+    assert.equal((await ql1('POST', '/api/costs', { date: d10, cat: 'Điện nước', method: 'tienmat', amount: 1000000 })).status, 200);
+    assert.equal((await admin('POST', '/api/cashbank', { branch_id: 1, date: d10, kind: 'tm_sang_ck', amount: 1000000 })).status, 200);
+
+    // Hôm nay (trong cả 7 ngày và 30 ngày): Thu TM 2tr, Thu CK 3tr, Chi CK 500k -> ròng TM 2tr, CK 2.5tr; chuyển CK->TM 200k
+    assert.equal((await ql1('POST', '/api/revenue', { date: d0, cash: 2000000, transfer: 3000000 })).status, 200);
+    assert.equal((await ql1('POST', '/api/costs', { date: d0, cat: 'Marketing', method: 'chuyenkhoan', amount: 500000 })).status, 200);
+    assert.equal((await admin('POST', '/api/cashbank', { branch_id: 1, date: d0, kind: 'ck_sang_tm', amount: 200000 })).status, 200);
+
+    // Lọc đúng 1 ngày hôm nay (d0..d0)
+    const rToday = (await admin('GET', `/api/cashbank?from=${d0}&to=${d0}`)).data;
+    assert.equal(rToday.summary.period_main_cash, 2000000);
+    assert.equal(rToday.summary.period_main_bank, 2500000);
+    assert.equal(rToday.summary.period_main_total, 4500000);
+    assert.equal(rToday.summary.period_cb_cash, 200000);
+    assert.equal(rToday.summary.period_cb_bank, -200000);
+    assert.equal(rToday.summary.period_adj_cash_bal, 2200000);
+    assert.equal(rToday.summary.period_adj_bank_bal, 2300000);
+    assert.equal(rToday.summary.period_adj_total, 4500000);
+    // Số dư lũy kế trong by_branch vẫn đầy đủ cả d10 + d0 để Điều chỉnh số dư chính xác
+    assert.equal(rToday.by_branch[1].main_cash, 6000000);
+    assert.equal(rToday.by_branch[1].adj_cash, 5200000);
+
+    // Lọc đúng ngày d10..d10
+    const rD10 = (await admin('GET', `/api/cashbank?from=${d10}&to=${d10}`)).data;
+    assert.equal(rD10.summary.period_main_cash, 4000000);
+    assert.equal(rD10.summary.period_main_bank, 0);
+    assert.equal(rD10.summary.period_adj_cash_bal, 3000000);
+    assert.equal(rD10.summary.period_adj_bank_bal, 1000000);
+
+    // Lọc ngược ngày (from = d0 > to = d1) -> tự chuẩn hóa thành from = d1, to = d0
+    const rInv = (await admin('GET', `/api/cashbank?from=${d0}&to=${d1}`)).data;
+    assert.equal(rInv.from, d1);
+    assert.equal(rInv.to, d0);
+    assert.equal(rInv.summary.period_main_cash, 2000000);
+
+    // Tab 4 Báo cáo (/api/cashbank/report): period=7 chỉ gồm d0, period=30 gồm cả d10 + d0
+    const rep7 = (await admin('GET', '/api/cashbank/report?period=7')).data;
+    assert.equal(rep7.cols[0].main_cash, 2000000);
+    assert.equal(rep7.cols[0].adj_cash, 2200000);
+    assert.equal(rep7.cols[0].main_bank, 2500000);
+    assert.equal(rep7.cols[0].adj_bank, 2300000);
+
+    const rep30 = (await admin('GET', '/api/cashbank/report?period=30')).data;
+    assert.equal(rep30.cols[0].main_cash, 6000000);
+    assert.equal(rep30.cols[0].adj_cash, 5200000);
+    assert.equal(rep30.cols[0].main_bank, 2500000);
+    assert.equal(rep30.cols[0].adj_bank, 3300000);
+  } finally { s.close(); }
+});
+
 test('Chịu lỗi 42P01: nếu chưa chạy SQL 05 thì /api/cashbank trả 503 rõ ràng, /api/report vẫn 200 OK', async () => {
   const s = await boot();
   try {
