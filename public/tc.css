@@ -30,6 +30,15 @@ td .icon-btn.act-edit:hover{background:#cfe2f8;border-color:rgba(31,78,140,.6)}
 .cb-preview{margin-top:12px;padding:12px 14px;border-radius:14px;background:var(--fill);display:grid;gap:6px;font-size:.92rem}
 .cb-preview > div{display:flex;justify-content:space-between;align-items:center;gap:12px}
 .cb-preview .cb-diff{padding-top:8px;margin-top:4px;border-top:1px solid var(--line);font-weight:700}
+.cb-pair{display:grid;grid-template-columns:1fr 1fr;gap:18px;margin-bottom:18px;align-items:stretch}
+.cb-pair > .card{margin-bottom:0;min-width:0}
+.cb-pair .cb-actual{border-color:rgba(59,123,196,.45)}
+.cb-head{display:flex;justify-content:space-between;align-items:center;gap:10px;margin-bottom:8px}
+.cb-head h2{margin:0}
+.cb-bar{display:flex;justify-content:space-between;align-items:center;gap:12px;flex-wrap:wrap;margin-bottom:14px}
+.cb-rep-tbl th.num{white-space:normal;line-height:1.25}
+.cb-rep-tbl th,.cb-rep-tbl td{padding:11px 8px}
+@media (max-width:820px){.cb-pair{grid-template-columns:minmax(0,1fr)}}
 @media (max-width:700px){.page-head > .row{flex:1 1 100% !important;width:100%}.page-head > .row > *{flex:1 1 0}}
 .quick{display:flex;gap:10px;flex-wrap:wrap;margin-bottom:14px}.quick button{flex:1 1 170px;padding:14px 16px;font-size:1rem}
 .report-tbl td:first-child{white-space:normal;min-width:140px;max-width:240px}

@@ -177,96 +177,95 @@ async function chiPhi(el, signal) {
   $$('[data-x]', el).forEach(b => b.onclick = safe(async () => { if (await confirmBox('Xóa khoản chi phí này?')) { await post(`/api/expenses/${b.dataset.x}/delete`); clearReportMem(); chiPhi(el); } }));
 }
 
-// ================= TIỀN MẶT & CHUYỂN KHOẢN (Sổ riêng kế thừa 1 chiều — chỉ TỔNG & Kế Toán) =================
-const cbFl = { from: '', to: '', channel: '', kind: '', reconciled: '' };
-const CB_CH = { tienmat: 'Tiền mặt', chuyenkhoan: 'Chuyển khoản' };
-const CB_KIND = { nap: 'Nạp tiền', rut: 'Rút tiền', dieuchinh: 'Điều chỉnh' };
-const CB_REC = { chua: ['Chưa đối chiếu', 'warn'], khop: ['Đã khớp', 'ok'], lech: ['Lệch', 'bad'] };
-const CB_ACT = { edit: 'Điều chỉnh phiếu', delete: 'Xóa phiếu', reconcile_row: 'Đối chiếu phiếu', reconcile_bal: 'Đối chiếu số dư' };
+// ================= TIỀN MẶT & CHUYỂN KHOẢN (chỉ TỔNG & Kế Toán) =================
+const cbFl = { from: '', to: '', channel: '', kind: '', sub: 'tx' };
+const CB_CH = { tienmat: 'TM', chuyenkhoan: 'CK' };
+const CB_CH_FULL = { tienmat: 'Tiền mặt', chuyenkhoan: 'Chuyển khoản' };
+const CB_KIND = { nap: 'Nạp', rut: 'Rút', dieuchinh: 'Điều chỉnh' };
+const CB_ACT = { edit: 'Sửa phiếu', delete: 'Xóa phiếu', reconcile_bal: 'Điều chỉnh số dư' };
+const splitPct = (a, b) => { const pA = Math.max(0, a || 0), pB = Math.max(0, b || 0), t = pA + pB; return t ? Math.round(pA / t * 100) : 50; };
+const diffTag = n => n ? ` <small class="${n > 0 ? 'plus' : 'minus'}">(${svnd(n)})</small>` : '';
 
 function cbLogHtml(log) {
-  if (!log.length) return '<p class="empty">Chưa có lịch sử đối chiếu hay điều chỉnh nào.</p>';
-  const fmtRec = r => CB_REC[r]?.[0] || r || '—';
+  const list = log.filter(l => l.action !== 'reconcile_row');
+  if (!list.length) return '<p class="empty">Chưa có lịch sử.</p>';
   const detail = l => {
-    if (l.action === 'reconcile_bal') return `Sổ ${vnd(l.old_amount)} → Thực tế <b>${vnd(l.new_amount)}</b> (${l.diff ? `<span class="${l.diff > 0 ? 'plus' : 'minus'}">${svnd(l.diff)}</span>` : '<span class="pos">Khớp 0 ₫</span>'})`;
-    if (l.action === 'reconcile_row') return `Phiếu #${l.entry_id || ''}: ${fmtRec(l.old_reconciled)} → <b>${fmtRec(l.new_reconciled)}</b>`;
-    if (l.action === 'delete') return `Xóa ${CB_KIND[l.old_kind] || l.old_kind} ${dmyFull(l.old_date || '')}: ${vnd(Math.abs(l.old_amount || 0))}${l.old_note ? ' · ' + esc(l.old_note) : ''}`;
-    return `${CB_KIND[l.old_kind] || ''} ${vnd(l.old_amount)} → <b>${CB_KIND[l.new_kind] || ''} ${vnd(l.new_amount)}</b>${l.diff ? ` (${svnd(l.diff)})` : ''}`;
+    if (l.action === 'reconcile_bal') return `${CB_CH_FULL[l.channel] || l.channel}: ${vnd(l.old_amount)} → <b>${vnd(l.new_amount)}</b>${l.diff ? ` <span class="${l.diff > 0 ? 'plus' : 'minus'}">(${svnd(l.diff)})</span>` : ''}`;
+    if (l.action === 'delete') return `${CB_KIND[l.old_kind] || l.old_kind} · ${CB_CH[l.old_channel || l.channel] || ''} (${dmyFull(l.old_date || '')}): ${vnd(Math.abs(l.old_amount || 0))}`;
+    return `${CB_KIND[l.old_kind] || ''} ${vnd(l.old_amount)} → <b>${CB_KIND[l.new_kind] || ''} ${vnd(l.new_amount)}</b>`;
   };
-  return `<div class="table-wrap"><table><thead><tr><th>Lúc</th>${multi() ? '<th>Chi nhánh</th>' : ''}<th>Hình thức</th><th>Thao tác</th><th>Chi tiết</th><th>Lý do / ghi chú</th><th>Người thực hiện</th></tr></thead>
-    <tbody>${log.map(l => `<tr><td>${dmyFull(l.at.slice(0, 10))} ${hm(l.at)}</td>${multi() ? `<td>${esc(l.branch || '')}</td>` : ''}<td><span class="badge">${esc(CB_CH[l.channel] || l.channel)}</span></td><td>${esc(CB_ACT[l.action] || l.action)}</td><td>${detail(l)}</td><td>${esc(l.reason || '')}</td><td>${esc(l.by_name || '')}</td></tr>`).join('')}</tbody></table></div>`;
+  return `<div class="table-wrap"><table><thead><tr><th>Lúc</th>${multi() ? '<th>Cơ sở</th>' : ''}<th>Thao tác</th><th>Chi tiết</th><th>Lý do</th></tr></thead>
+    <tbody>${list.map(l => `<tr><td>${dmyFull(l.at.slice(0, 10))} ${hm(l.at)}</td>${multi() ? `<td>${esc(l.branch || '')}</td>` : ''}<td><b>${esc(CB_ACT[l.action] || l.action)}</b></td><td>${detail(l)}</td><td>${esc(l.reason || '')}${l.by_name ? `<div class="muted" style="font-size:.78rem">${esc(l.by_name)}</div>` : ''}</td></tr>`).join('')}</tbody></table></div>`;
 }
 
-function openCbReconcileBal(data, done) {
+function openCbAdd(done) {
+  const d = modal(`<h2>Nạp / Rút</h2><form id="f"><div class="form-grid">
+    ${pickSel()}${dateInput('d')}
+    <p><label for="k">Thao tác</label><select id="k"><option value="nap">Nạp (+)</option><option value="rut">Rút (−)</option><option value="tm_sang_ck">Chuyển TM → CK</option><option value="ck_sang_tm">Chuyển CK → TM</option></select></p>
+    <p id="chp"><label for="ch">Hình thức</label><select id="ch"><option value="tienmat">Tiền mặt</option><option value="chuyenkhoan">Chuyển khoản</option></select></p>
+    ${mny('a', 'Số tiền (₫)')}
+    <p><label for="n">Ghi chú</label><input id="n" maxlength="300"></p>
+    </div><div class="row" style="margin-top:16px"><button type="button" data-close>Hủy</button><button class="primary">Lưu</button></div></form>`, 'dlg-sm');
+  const f = $('#f', d); bindMoney(f);
+  const syncCh = () => { $('#chp', f).hidden = ['tm_sang_ck', 'ck_sang_tm'].includes($('#k', f).value); };
+  $('#k', f).onchange = syncCh; syncCh();
+  f.onsubmit = safe(async e => {
+    e.preventDefault();
+    await post('/api/cashbank', { branch_id: Number($('#b', f)?.value || me.branches[0]?.id), date: $('#d', f).value, kind: $('#k', f).value, channel: $('#ch', f).value, amount: mv($('#a', f)), note: $('#n', f).value });
+    clearReportMem(); d.close(); toast('Đã lưu'); done();
+  });
+}
+
+function openCbAdjustBal(data, done) {
   const cur = localStorage.getItem('nv-branch') || '';
   const defBr = me.branches.some(b => String(b.id) === cur) ? cur : String(me.branches[0]?.id || '');
-  const d = modal(`<h2>Đối chiếu & điều chỉnh số dư thực tế</h2><form id="f"><div class="form-grid">
+  const d = modal(`<h2>Điều chỉnh số dư</h2><form id="f"><div class="form-grid">
     <p><label for="b">Chi nhánh</label><select id="b">${me.branches.map(b => `<option value="${b.id}" ${String(b.id) === defBr ? 'selected' : ''}>${esc(b.name)}</option>`).join('')}</select></p>
     <p><label for="ch">Hình thức</label><select id="ch"><option value="tienmat">Tiền mặt</option><option value="chuyenkhoan">Chuyển khoản</option></select></p>
     ${dateInput('d')}</div>
     <div id="pv" class="cb-preview"></div>
-    <div class="form-grid" style="margin-top:12px">${smny('act', 'Số tiền thực tế (kiểm đếm / sao kê) (₫)')}
-    <p><label for="r" id="rl">Lý do điều chỉnh</label><input id="r" maxlength="300" placeholder="Ví dụ: đối chiếu sao kê / kiểm két cuối ngày"></p></div>
-    <p class="muted" style="margin:8px 0 14px">Nếu thực tế lệch với số dư Bảng phụ hiện tại, hệ thống tự tạo 1 bút toán Điều chỉnh trên bảng phụ (KHÔNG thay đổi Bảng chính).</p>
-    <div class="row"><button type="button" data-close>Hủy</button><button class="primary">Xác nhận đối chiếu</button></div></form>`, 'dlg-sm');
+    <div class="form-grid" style="margin-top:12px">${smny('act', 'Số dư thực tế (₫)')}
+    <p><label for="r" id="rl">Lý do</label><input id="r" maxlength="300"></p></div>
+    <div class="row" style="margin-top:16px"><button type="button" data-close>Hủy</button><button class="primary">Lưu</button></div></form>`, 'dlg-sm');
   const f = $('#f', d); bindSignedMoney(f);
   const infoOf = () => {
     const x = data.by_branch[$('#b', f).value] || { main_cash: 0, main_bank: 0, cb_cash: 0, cb_bank: 0, adj_cash: 0, adj_bank: 0 };
     return $('#ch', f).value === 'tienmat'
-      ? { main: x.main_cash, cb: x.cb_cash, adj: x.adj_cash }
-      : { main: x.main_bank, cb: x.cb_bank, adj: x.adj_bank };
+      ? { main: x.main_cash, adj: x.adj_cash }
+      : { main: x.main_bank, adj: x.adj_bank };
   };
   const renderPv = () => {
     const inf = infoOf(), act = smv($('#act', f)), diff = act - inf.adj;
-    $('#pv', f).innerHTML = `<div><span class="muted">Số dư Bảng chính</span><b>${vnd(inf.main)}</b></div>
-      <div><span class="muted">Nạp / Rút / ĐC bảng phụ</span><b>${svnd(inf.cb)}</b></div>
-      <div><span class="muted">Số dư Bảng phụ hiện tại</span><b>${vnd(inf.adj)}</b></div>
-      <div class="cb-diff"><span>Chênh lệch (Thực tế − Bảng phụ)</span><b class="${diff > 0 ? 'plus' : diff < 0 ? 'minus' : 'pos'}">${diff === 0 ? '0 ₫ (Khớp)' : svnd(diff)}</b></div>`;
+    $('#pv', f).innerHTML = `<div><span class="muted">Doanh thu</span><b>${vnd(inf.main)}</b></div>
+      <div><span class="muted">Thực tế hiện tại</span><b>${vnd(inf.adj)}</b></div>
+      <div class="cb-diff"><span>Chênh lệch</span><b class="${diff > 0 ? 'plus' : diff < 0 ? 'minus' : 'pos'}">${svnd(diff)}</b></div>`;
     $('#r', f).required = diff !== 0;
-    $('#rl', f).textContent = diff !== 0 ? 'Lý do điều chỉnh (bắt buộc)' : 'Ghi chú đối chiếu (không bắt buộc)';
   };
   const syncActual = () => { setSmny($('#act', f), infoOf().adj); renderPv(); };
   $('#b', f).onchange = syncActual; $('#ch', f).onchange = syncActual; $('#act', f).addEventListener('input', renderPv); syncActual();
   f.onsubmit = safe(async e => {
     e.preventDefault();
-    const res = await post('/api/cashbank/reconcile-balance', { branch_id: Number($('#b', f).value), date: $('#d', f).value, channel: $('#ch', f).value, actual_balance: smv($('#act', f)), reason: $('#r', f).value });
-    clearReportMem(); d.close();
-    toast(res.diff ? `Đã điều chỉnh ${svnd(res.diff)} về đúng ${vnd(res.actual)}` : 'Đã xác nhận khớp số dư');
-    done();
+    await post('/api/cashbank/reconcile-balance', { branch_id: Number($('#b', f).value), date: $('#d', f).value, channel: $('#ch', f).value, actual_balance: smv($('#act', f)), reason: $('#r', f).value });
+    clearReportMem(); d.close(); toast('Đã cập nhật'); done();
   });
 }
 
 function openCbAdjustRow(row, done) {
   const isAdj = row.kind === 'dieuchinh';
-  const d = modal(`<h2>Điều chỉnh phiếu #${row.id}</h2><form id="f"><div class="form-grid">
+  const d = modal(`<h2>Sửa phiếu #${row.id}</h2><form id="f"><div class="form-grid">
     ${dateInput('d', row.date)}
     <p><label for="ch">Hình thức</label><select id="ch"><option value="tienmat" ${row.channel === 'tienmat' ? 'selected' : ''}>Tiền mặt</option><option value="chuyenkhoan" ${row.channel === 'chuyenkhoan' ? 'selected' : ''}>Chuyển khoản</option></select></p>
-    <p><label for="k">Loại</label><select id="k">${isAdj ? '<option value="dieuchinh" selected>Điều chỉnh</option>' : `<option value="nap" ${row.kind === 'nap' ? 'selected' : ''}>Nạp tiền (+)</option><option value="rut" ${row.kind === 'rut' ? 'selected' : ''}>Rút tiền (−)</option>`}</select></p>
-    ${isAdj ? smny('a', 'Số tiền điều chỉnh (₫, có thể âm)') : mny('a', 'Số tiền (₫)')}
-    <p><label for="n">Ghi chú phiếu</label><input id="n" maxlength="300" value="${esc(row.note || '')}"></p>
-    <p><label for="r">Lý do điều chỉnh (bắt buộc)</label><input id="r" maxlength="300" required placeholder="Ví dụ: nhập nhầm số tiền / sai kênh"></p>
-    </div><p class="muted" style="margin:8px 0 14px">Mọi thay đổi được lưu lại bản trước và sau trong Lịch sử đối chiếu & điều chỉnh.</p>
-    <div class="row"><button type="button" data-close>Hủy</button><button class="primary">Lưu điều chỉnh</button></div></form>`, 'dlg-sm');
+    <p><label for="k">Loại</label><select id="k">${isAdj ? '<option value="dieuchinh" selected>Điều chỉnh</option>' : `<option value="nap" ${row.kind === 'nap' ? 'selected' : ''}>Nạp (+)</option><option value="rut" ${row.kind === 'rut' ? 'selected' : ''}>Rút (−)</option>`}</select></p>
+    ${isAdj ? smny('a', 'Số tiền (₫)') : mny('a', 'Số tiền (₫)')}
+    <p><label for="n">Ghi chú</label><input id="n" maxlength="300" value="${esc(row.note || '')}"></p>
+    <p><label for="r">Lý do sửa</label><input id="r" maxlength="300" required></p>
+    </div><div class="row" style="margin-top:16px"><button type="button" data-close>Hủy</button><button class="primary">Lưu</button></div></form>`, 'dlg-sm');
   const f = $('#f', d);
   if (isAdj) { bindSignedMoney(f); setSmny($('#a', f), row.amount); } else { bindMoney(f); setMny($('#a', f), row.amount); }
   f.onsubmit = safe(async e => {
     e.preventDefault();
     await post(`/api/cashbank/${row.id}/adjust`, { date: $('#d', f).value, channel: $('#ch', f).value, kind: $('#k', f).value, amount: isAdj ? smv($('#a', f)) : mv($('#a', f)), note: $('#n', f).value, reason: $('#r', f).value });
-    clearReportMem(); d.close(); toast('Đã điều chỉnh phiếu'); done();
-  });
-}
-
-function openCbReconcileRow(row, done) {
-  const defSt = row.reconciled === 'chua' ? 'khop' : row.reconciled;
-  const d = modal(`<h2>Đối chiếu phiếu #${row.id}</h2>
-    <p class="muted" style="margin-top:-6px">${dmyFull(row.date)} · ${esc(row.branch || '')} · ${esc(CB_CH[row.channel] || row.channel)} · <b>${esc(CB_KIND[row.kind] || row.kind)} ${svnd(row.delta)}</b></p>
-    <form id="f"><p><label for="st">Trạng thái đối chiếu</label><select id="st"><option value="khop" ${defSt === 'khop' ? 'selected' : ''}>Đã khớp</option><option value="lech" ${defSt === 'lech' ? 'selected' : ''}>Lệch (cần kiểm tra / điều chỉnh)</option><option value="chua" ${defSt === 'chua' ? 'selected' : ''}>Chưa đối chiếu</option></select></p>
-    <p><label for="rn">Ghi chú đối chiếu</label><input id="rn" maxlength="300" value="${esc(row.reconciled_note || '')}" placeholder="Ví dụ: khớp sao kê ngày 15/12"></p>
-    <div class="row"><button type="button" data-close>Hủy</button><button class="primary">Lưu đối chiếu</button></div></form>`, 'dlg-sm');
-  $('#f', d).onsubmit = safe(async e => {
-    e.preventDefault();
-    await post(`/api/cashbank/${row.id}/reconcile`, { status: $('#st', d).value, note: $('#rn', d).value });
-    clearReportMem(); d.close(); toast('Đã cập nhật trạng thái đối chiếu'); done();
+    clearReportMem(); d.close(); toast('Đã cập nhật'); done();
   });
 }
 
@@ -275,90 +274,87 @@ async function tienMatCk(el, signal) {
   const qs = new URLSearchParams({ from: cbFl.from, to: cbFl.to });
   if (cbFl.channel) qs.set('channel', cbFl.channel);
   if (cbFl.kind) qs.set('kind', cbFl.kind);
-  if (cbFl.reconciled) qs.set('reconciled', cbFl.reconciled);
   const d = await api('/api/cashbank?' + qs.toString(), { signal }), s = d.summary;
-  const tile = (icon, label, val, sub, cls = '') => `<div class="tile ${cls}"><div class="kh">${gi(icon)}<span>${label}</span></div><div class="big">${val}</div><div class="muted">${sub || '&nbsp;'}</div></div>`;
-  const kindBadge = k => k === 'nap' ? '<span class="badge ok">Nạp</span>' : k === 'rut' ? '<span class="badge bad">Rút</span>' : '<span class="badge warn">Điều chỉnh</span>';
-  el.innerHTML = `<div class="page-head"><div><h1>Tiền mặt & Chuyển khoản</h1><div class="upd">Sổ nạp / rút và đối chiếu riêng (kế thừa 1 chiều từ Bảng chính · chỉ TỔNG và Kế Toán).</div></div><div class="row" style="flex:0 0 auto"><button class="primary" id="btnRecBal">${ic('checkc')} Đối chiếu số dư</button></div></div>
-    <div class="notice">${ic('alert')} Bảng phụ tự động cộng tiếp thu chi từ Bảng chính. Mọi lệnh <b>Nạp / Rút / Chuyển quỹ / Điều chỉnh</b> ở đây <b>KHÔNG làm thay đổi</b> Doanh thu, Chi phí, Lãi lỗ hay Bảng chính.</div>
+  const pM = splitPct(s.main_cash, s.main_bank), pS = splitPct(s.adj_cash, s.adj_bank);
+  const napTot = (s.period_nap_cash || 0) + (s.period_nap_bank || 0), rutTot = (s.period_rut_cash || 0) + (s.period_rut_bank || 0), adjTot = (s.period_adj_cash || 0) + (s.period_adj_bank || 0);
+  const logList = d.log.filter(l => l.action !== 'reconcile_row');
+  const kindCls = k => k === 'nap' ? 'ok' : k === 'rut' ? 'bad' : 'warn';
+  el.innerHTML = `<div class="page-head"><div><h1>Tiền mặt & Chuyển khoản</h1></div><div class="row" style="flex:0 0 auto"><button id="btnAdjBal">Điều chỉnh số dư</button><button class="primary" id="btnAddCb">${ic('plus')} Nạp / Rút</button></div></div>
     ${d.kho_warn ? `<div class="notice bad">${ic('alert')} ${esc(d.kho_warn)}</div>` : ''}
-    <div class="kpis">
-      ${tile('cash', 'Tiền mặt (Bảng phụ)', vnd(s.adj_cash), `Bảng chính ${vnd(s.main_cash)} · Bảng phụ ${svnd(s.cb_delta_cash)}`, s.adj_cash < 0 ? 'warn' : 'accent')}
-      ${tile('wallet', 'Chuyển khoản (Bảng phụ)', vnd(s.adj_bank), `Bảng chính ${vnd(s.main_bank)} · Bảng phụ ${svnd(s.cb_delta_bank)}`, s.adj_bank < 0 ? 'warn' : 'accent')}
-      ${tile('table', 'Tổng quỹ (Bảng phụ)', vnd(s.adj_total), `Bảng chính ${vnd(s.main_total)} · Chênh ${svnd(s.cb_delta_total)}`, s.adj_total < 0 ? 'warn' : '')}
-      ${tile('checkc', 'Đối chiếu (trong kỳ)', `${s.cnt_khop} khớp`, `${s.cnt_chua} chưa · ${s.cnt_lech} lệch`, s.cnt_lech > 0 ? 'warn' : '')}
+    <div class="cb-pair">
+      <div class="card">
+        <div class="cb-head"><h2>${gi('cash')} Doanh thu</h2><span class="muted">TM ${pM}% · CK ${100 - pM}%</span></div>
+        <div class="split"><i style="width:${pM}%;background:#6fa8e0"></i><i style="width:${100 - pM}%;background:#12315f"></i></div>
+        <ul class="list">
+          <li><div><b>Tiền mặt</b></div><b>${v(s.main_cash)}</b></li>
+          <li><div><b>Chuyển khoản</b></div><b>${v(s.main_bank)}</b></li>
+          <li><div class="muted">Thu (TM / CK)</div><span>${vnd(s.main_rev_cash)} / ${vnd(s.main_rev_bank)}</span></li>
+          <li><div class="muted">Chi (TM / CK)</div><span>${vnd(s.main_out_cash)} / ${vnd(s.main_out_bank)}</span></li>
+          <li class="sum"><div><b>Tổng cộng</b></div><b>${v(s.main_total)}</b></li>
+        </ul>
+      </div>
+      <div class="card cb-actual">
+        <div class="cb-head"><h2>${gi('wallet')} Thực tế</h2><span class="muted">TM ${pS}% · CK ${100 - pS}%</span></div>
+        <div class="split"><i style="width:${pS}%;background:#6fa8e0"></i><i style="width:${100 - pS}%;background:#12315f"></i></div>
+        <ul class="list">
+          <li><div><b>Tiền mặt</b></div><b>${v(s.adj_cash)}${diffTag(s.cb_delta_cash)}</b></li>
+          <li><div><b>Chuyển khoản</b></div><b>${v(s.adj_bank)}${diffTag(s.cb_delta_bank)}</b></li>
+          <li><div class="muted">Nạp / Rút</div><span>+${vnd(napTot)} / −${vnd(rutTot)}</span></li>
+          <li><div class="muted">Điều chỉnh</div><span>${svnd(adjTot)}</span></li>
+          <li class="sum"><div><b>Tổng cộng</b></div><b>${v(s.adj_total)}${diffTag(s.cb_delta_total)}</b></li>
+        </ul>
+      </div>
     </div>
-    <div class="card"><h2>${gi('plus')} Ghi Nạp / Rút / Chuyển quỹ nội bộ</h2>
-      <form id="cbf"><div class="form-grid">${pickSel()}${dateInput('d')}
-        <p><label for="k">Thao tác</label><select id="k"><option value="nap">Nạp tiền (+)</option><option value="rut">Rút tiền (−)</option><option value="tm_sang_ck">Chuyển Tiền mặt → Chuyển khoản</option><option value="ck_sang_tm">Chuyển Chuyển khoản → Tiền mặt</option></select></p>
-        <p id="chp"><label for="ch">Hình thức</label><select id="ch"><option value="tienmat">Tiền mặt</option><option value="chuyenkhoan">Chuyển khoản</option></select></p>
-        ${mny('a', 'Số tiền (₫)')}
-        <p><label for="n">Ghi chú</label><input id="n" maxlength="300" placeholder="Ví dụ: Nộp tiền mặt ra NH / Rút tiền mặt"></p>
-        <p><button class="primary" style="width:100%">Lưu giao dịch</button></p></div>
-        <p class="muted" id="cbHint" style="margin:10px 0 0">Chọn "Chuyển Tiền mặt → Chuyển khoản" để vừa trừ Tiền mặt vừa cộng Chuyển khoản trong 1 lần bấm.</p>
-      </form></div>
-    <div class="card"><h2>${gi('receipt')} Danh sách phiếu Nạp / Rút / Điều chỉnh</h2>
-      <div class="toolbar"><label>Từ <input id="ff" type="date" value="${cbFl.from}"></label><label>Đến <input id="ft" type="date" value="${cbFl.to}"></label>
-        <label>Hình thức <select id="fch"><option value="">Tất cả</option><option value="tienmat" ${cbFl.channel === 'tienmat' ? 'selected' : ''}>Tiền mặt</option><option value="chuyenkhoan" ${cbFl.channel === 'chuyenkhoan' ? 'selected' : ''}>Chuyển khoản</option></select></label>
-        <label>Loại <select id="fk"><option value="">Tất cả</option><option value="nap" ${cbFl.kind === 'nap' ? 'selected' : ''}>Nạp</option><option value="rut" ${cbFl.kind === 'rut' ? 'selected' : ''}>Rút</option><option value="dieuchinh" ${cbFl.kind === 'dieuchinh' ? 'selected' : ''}>Điều chỉnh</option></select></label>
-        <label>Đối chiếu <select id="frc"><option value="">Tất cả</option><option value="chua" ${cbFl.reconciled === 'chua' ? 'selected' : ''}>Chưa đối chiếu</option><option value="khop" ${cbFl.reconciled === 'khop' ? 'selected' : ''}>Đã khớp</option><option value="lech" ${cbFl.reconciled === 'lech' ? 'selected' : ''}>Lệch</option></select></label></div>
-      ${d.rows.length ? `<div class="table-wrap"><table><thead><tr><th>Ngày</th>${multi() ? '<th>Chi nhánh</th>' : ''}<th>Hình thức</th><th>Loại</th><th class="num">Số tiền</th><th>Ghi chú</th><th>Đối chiếu</th><th>Người nhập</th><th></th></tr></thead>
-        <tbody>${d.rows.map(x => { const [rl, rc] = CB_REC[x.reconciled] || CB_REC.chua; return `<tr><td>${dmyFull(x.date)}</td>${multi() ? `<td>${esc(x.branch || '')}</td>` : ''}<td><span class="badge">${esc(CB_CH[x.channel] || x.channel)}</span></td><td>${kindBadge(x.kind)}</td>
+    <div class="card">
+      <div class="cb-bar">
+        <div class="tabs" style="margin:0"><button data-sub="tx" class="${cbFl.sub === 'tx' ? 'on' : ''}">Phiếu (${d.rows.length})</button><button data-sub="log" class="${cbFl.sub === 'log' ? 'on' : ''}">Lịch sử (${logList.length})</button></div>
+        ${cbFl.sub === 'tx' ? `<div class="toolbar" style="margin:0"><input id="ff" type="date" value="${cbFl.from}" aria-label="Từ ngày"><input id="ft" type="date" value="${cbFl.to}" aria-label="Đến ngày">
+          <select id="fch" aria-label="Kênh"><option value="">Tất cả kênh</option><option value="tienmat" ${cbFl.channel === 'tienmat' ? 'selected' : ''}>Tiền mặt</option><option value="chuyenkhoan" ${cbFl.channel === 'chuyenkhoan' ? 'selected' : ''}>Chuyển khoản</option></select>
+          <select id="fk" aria-label="Loại"><option value="">Tất cả loại</option><option value="nap" ${cbFl.kind === 'nap' ? 'selected' : ''}>Nạp</option><option value="rut" ${cbFl.kind === 'rut' ? 'selected' : ''}>Rút</option><option value="dieuchinh" ${cbFl.kind === 'dieuchinh' ? 'selected' : ''}>Điều chỉnh</option></select></div>` : ''}
+      </div>
+      ${cbFl.sub === 'tx' ? (d.rows.length ? `<div class="table-wrap"><table><thead><tr><th>Ngày</th>${multi() ? '<th>Cơ sở</th>' : ''}<th>Loại</th><th class="num">Số tiền</th><th>Ghi chú</th><th></th></tr></thead>
+        <tbody>${d.rows.map(x => `<tr><td>${dmyFull(x.date)}</td>${multi() ? `<td>${esc(x.branch || '')}</td>` : ''}<td><span class="badge ${kindCls(x.kind)}">${esc(CB_KIND[x.kind] || x.kind)} · ${esc(CB_CH[x.channel] || x.channel)}</span></td>
           <td class="num"><span class="${x.delta >= 0 ? 'plus' : 'minus'}">${svnd(x.delta)}</span></td>
-          <td>${esc(x.note || '')}${x.updated_at ? ' <span class="badge">Đã sửa</span>' : ''}</td>
-          <td><span class="badge ${rc}">${rl}</span>${x.rec_by_name ? `<div class="muted" style="font-size:.76rem">${esc(x.rec_by_name)}${x.reconciled_note ? ' · ' + esc(x.reconciled_note) : ''}</div>` : ''}</td>
-          <td>${esc(x.by_name || '')}</td>
-          <td><div class="row-act"><button class="icon-btn act-ok" data-rec="${x.id}" title="Đối chiếu phiếu" aria-label="Đối chiếu">${ic('checkc')}</button><button class="icon-btn act-edit" data-adj="${x.id}" title="Điều chỉnh phiếu" aria-label="Điều chỉnh">${ic('pencil')}</button><button class="icon-btn" data-del="${x.id}" title="Xóa phiếu" aria-label="Xóa">${ic('trash')}</button></div></td></tr>`; }).join('')}</tbody></table></div>` : '<p class="empty">Chưa có phiếu nạp / rút hay điều chỉnh nào trong khoảng thời gian này.</p>'}</div>
-    <div class="card"><h2>${gi('table')} Lịch sử đối chiếu & điều chỉnh</h2>${cbLogHtml(d.log)}</div>`;
+          <td>${esc(x.note || '')}${x.by_name ? `<div class="muted" style="font-size:.78rem">${esc(x.by_name)}${x.updated_at ? ' · Đã sửa' : ''}</div>` : ''}</td>
+          <td class="num"><div class="row-act"><button class="icon-btn act-edit" data-adj="${x.id}" title="Sửa" aria-label="Sửa">${ic('pencil')}</button><button class="icon-btn" data-del="${x.id}" title="Xóa" aria-label="Xóa">${ic('trash')}</button></div></td></tr>`).join('')}</tbody></table></div>` : '<p class="empty">Chưa có phiếu.</p>') : cbLogHtml(d.log)}
+    </div>`;
   const again = () => tienMatCk(el);
-  const f = $('#cbf', el); bindMoney(f);
-  const syncCh = () => { const sw = ['tm_sang_ck', 'ck_sang_tm'].includes($('#k', f).value); $('#chp', f).hidden = sw; };
-  $('#k', f).onchange = syncCh; syncCh();
-  f.onsubmit = safe(async e => {
-    e.preventDefault();
-    const kind = $('#k', f).value;
-    await post('/api/cashbank', { branch_id: Number($('#b', f)?.value || me.branches[0]?.id), date: $('#d', f).value, kind, channel: $('#ch', f).value, amount: mv($('#a', f)), note: $('#n', f).value });
-    clearReportMem(); toast(['tm_sang_ck', 'ck_sang_tm'].includes(kind) ? 'Đã lưu chuyển quỹ nội bộ' : 'Đã lưu giao dịch'); again();
-  });
-  $('#btnRecBal', el).onclick = () => openCbReconcileBal(d, again);
-  $('#ff', el).onchange = e => { cbFl.from = e.target.value || cbFl.from; again(); };
-  $('#ft', el).onchange = e => { cbFl.to = e.target.value || cbFl.to; again(); };
-  $('#fch', el).onchange = e => { cbFl.channel = e.target.value; again(); };
-  $('#fk', el).onchange = e => { cbFl.kind = e.target.value; again(); };
-  $('#frc', el).onchange = e => { cbFl.reconciled = e.target.value; again(); };
-  $$('[data-rec]', el).forEach(b => b.onclick = () => { const row = d.rows.find(x => String(x.id) === b.dataset.rec); if (row) openCbReconcileRow(row, again); });
-  $$('[data-adj]', el).forEach(b => b.onclick = () => { const row = d.rows.find(x => String(x.id) === b.dataset.adj); if (row) openCbAdjustRow(row, again); });
-  $$('[data-del]', el).forEach(b => b.onclick = safe(async () => { if (await confirmBox('Xóa phiếu này khỏi sổ Tiền mặt & CK? (Thao tác được lưu lại trong lịch sử.)')) { await post(`/api/cashbank/${b.dataset.del}/delete`, {}); clearReportMem(); toast('Đã xóa phiếu'); again(); } }));
+  $('#btnAddCb', el).onclick = () => openCbAdd(again);
+  $('#btnAdjBal', el).onclick = () => openCbAdjustBal(d, again);
+  $$('[data-sub]', el).forEach(b => b.onclick = () => { cbFl.sub = b.dataset.sub; again(); });
+  if (cbFl.sub === 'tx') {
+    $('#ff', el).onchange = e => { cbFl.from = e.target.value || cbFl.from; again(); };
+    $('#ft', el).onchange = e => { cbFl.to = e.target.value || cbFl.to; again(); };
+    $('#fch', el).onchange = e => { cbFl.channel = e.target.value; again(); };
+    $('#fk', el).onchange = e => { cbFl.kind = e.target.value; again(); };
+    $$('[data-adj]', el).forEach(b => b.onclick = () => { const row = d.rows.find(x => String(x.id) === b.dataset.adj); if (row) openCbAdjustRow(row, again); });
+    $$('[data-del]', el).forEach(b => b.onclick = safe(async () => { if (await confirmBox('Xóa phiếu này?')) { await post(`/api/cashbank/${b.dataset.del}/delete`, {}); clearReportMem(); toast('Đã xóa'); again(); } }));
+  }
 }
 
 // ================= BÁO CÁO =================
 let tab = 'kqkd';
 const TABS = { kqkd: 'Kết quả kinh doanh', dongtien: 'Dòng tiền', taisan: 'Tài sản và tồn kho' };
 const reportTabs = () => canCb() ? { ...TABS, tienmatck: 'Tiền mặt & CK' } : TABS;
-// Mỗi báo cáo là một ma trận: cột là chi nhánh (+ Tổng), dòng có nhãn, kiểu (money | pct | cnt | sum | sub). Dùng chung cho màn hình và xuất Excel.
-function cbMatrix(cbR) {
-  const cols = [...cbR.cols, ...(cbR.cols.length > 1 ? [cbR.total] : [])], row = (label, f, kind = 'money') => ({ label, kind, vals: cols.map(f) });
-  return {
-    cols,
-    rows: [
-      row('Tiền mặt — Số dư Bảng chính (chỉ đọc)', c => c.main_cash, 'sub'),
-      row('Tiền mặt — Nạp trong kỳ', c => c.nap_cash, 'sub'),
-      row('Tiền mặt — Rút trong kỳ', c => c.rut_cash, 'sub'),
-      row('Tiền mặt — Điều chỉnh trong kỳ', c => c.adj_cash_p, 'sub'),
-      row('Tiền mặt — Tổng Nạp − Rút + Điều chỉnh (lũy kế)', c => c.cb_cash, 'sub'),
-      row('TIỀN MẶT SAU ĐIỀU CHỈNH (BẢNG PHỤ)', c => c.adj_cash, 'sum'),
-      row('Chuyển khoản — Số dư Bảng chính (chỉ đọc)', c => c.main_bank, 'sub'),
-      row('Chuyển khoản — Nạp trong kỳ', c => c.nap_bank, 'sub'),
-      row('Chuyển khoản — Rút trong kỳ', c => c.rut_bank, 'sub'),
-      row('Chuyển khoản — Điều chỉnh trong kỳ', c => c.adj_bank_p, 'sub'),
-      row('Chuyển khoản — Tổng Nạp − Rút + Điều chỉnh (lũy kế)', c => c.cb_bank, 'sub'),
-      row('CHUYỂN KHOẢN SAU ĐIỀU CHỈNH (BẢNG PHỤ)', c => c.adj_bank, 'sum'),
-      row('TỔNG QUỸ SAU ĐIỀU CHỈNH (TM + CK)', c => c.adj_total, 'sum'),
-      row('Phiếu chưa đối chiếu (trong kỳ)', c => c.cnt_chua, 'cnt'),
-      row('Phiếu đã khớp (trong kỳ)', c => c.cnt_khop, 'cnt'),
-      row('Phiếu đang lệch (trong kỳ)', c => c.cnt_lech, 'cnt'),
-    ],
-  };
+// Mỗi báo cáo là một ma trận: cột là chi nhánh (+ Tổng), dòng có nhãn, kiểu (money | pct | sum | sub). Dùng chung cho màn hình và xuất Excel.
+function cbReportTable(cbR) {
+  const rows = [...cbR.cols, ...(cbR.cols.length > 1 ? [cbR.total] : [])];
+  const subDiff = n => n ? `<div class="${n > 0 ? 'plus' : 'minus'}" style="font-size:.76rem">${svnd(n)}</div>` : '';
+  return `<div class="table-wrap report-tbl cb-rep-tbl"><table><thead><tr><th>Cơ sở</th><th class="num">Tiền mặt (Doanh thu)</th><th class="num">Tiền mặt (Thực tế)</th><th class="num">CK (Doanh thu)</th><th class="num">CK (Thực tế)</th><th class="num">Tổng doanh thu</th><th class="num">Tổng thực tế</th></tr></thead>
+    <tbody>${rows.map(c => `<tr class="${c.id ? '' : 'sum'}"><td><b>${esc(c.name)}</b></td>
+      <td class="num muted">${v(c.main_cash)}</td>
+      <td class="num"><b>${v(c.adj_cash)}</b>${subDiff(c.cb_cash)}</td>
+      <td class="num muted">${v(c.main_bank)}</td>
+      <td class="num"><b>${v(c.adj_bank)}</b>${subDiff(c.cb_bank)}</td>
+      <td class="num muted">${v(c.main_total)}</td>
+      <td class="num"><b>${v(c.adj_total)}</b>${subDiff(c.cb_total)}</td></tr>`).join('') || '<tr><td colspan="7" class="empty">Chưa có dữ liệu.</td></tr>'}</tbody></table></div>`;
+}
+function cbExcelSheet(cbR) {
+  const rows = [...cbR.cols, ...(cbR.cols.length > 1 ? [cbR.total] : [])];
+  return sheet('Tiền mặt & CK', [
+    ['Cơ sở', 'text'], ['Tiền mặt (Doanh thu)', 'money'], ['Tiền mặt (Thực tế)', 'money'],
+    ['CK (Doanh thu)', 'money'], ['CK (Thực tế)', 'money'], ['Tổng doanh thu', 'money'], ['Tổng thực tế', 'money'],
+  ], rows.map(c => [c.name, c.main_cash, c.adj_cash, c.main_bank, c.adj_bank, c.main_total, c.adj_total]));
 }
 function matrix(t, r) {
   const cols = [...r.cols, ...(r.cols.length > 1 ? [r.total] : [])], row = (label, f, kind = 'money') => ({ label, kind, vals: cols.map(f) }), subs = list => list.filter(o => cols.some(c => c.ops[o])).map(o => row(o, c => c.ops[o], 'sub'));
@@ -371,7 +367,7 @@ function matrix(t, r) {
     row('Theo dõi: chi từ TK chi tiêu (đã tính lúc nạp tiền)', c => c.out_fund, 'sub')] };
   return { cols, rows: [row('Trị giá tồn kho (giá nhập)', c => c.stock, 'sum'), row('Xuất dùng trong kỳ', c => c.cogs_used), row('Hàng hủy trong kỳ', c => c.cogs_waste)] };
 }
-const cellHtml = (x, kind) => kind === 'pct' ? pc(x) : kind === 'cnt' ? `${Number(x || 0).toLocaleString('vi-VN')} phiếu` : v(x);
+const cellHtml = (x, kind) => kind === 'pct' ? pc(x) : v(x);
 const table = (m, extra = '') => `<div class="table-wrap report-tbl"><table><thead><tr><th></th>${m.cols.map(c => `<th class="num">${esc(c.name)}</th>`).join('')}</tr></thead><tbody>${m.rows.map(r => `<tr class="${r.kind === 'sum' ? 'sum' : r.kind === 'sub' ? 'sub' : ''}"><td>${esc(r.label)}</td>${r.vals.map(x => `<td class="num">${cellHtml(x, r.kind)}</td>`).join('')}</tr>`).join('')}${extra}</tbody></table></div>`;
 
 async function fetchCbReport(signal) {
@@ -388,7 +384,7 @@ const baoCao = (el, signal) => {
       const seq = painting;
       paintBaoCao(el, r, null, true);
       try { const cbR = await fetchCbReport(signal); if (seq === painting && tab === 'tienmatck') paintBaoCao(el, r, cbR, false); }
-      catch (e) { if (seq === painting && tab === 'tienmatck' && e?.name !== 'AbortError') paintBaoCao(el, r, { error: e.message || 'Không tải được dữ liệu Tiền mặt & CK' }, false); }
+      catch (e) { if (seq === painting && tab === 'tienmatck' && e?.name !== 'AbortError') paintBaoCao(el, r, { error: e.message || 'Không tải được dữ liệu' }, false); }
     } else {
       paintBaoCao(el, r, null, false);
     }
@@ -397,14 +393,14 @@ const baoCao = (el, signal) => {
 function paintBaoCao(el, r, cbR = null, cbLoading = false) {
   const tabs = reportTabs();
   if (!tabs[tab]) tab = 'kqkd';
-  const m = tab === 'tienmatck' ? (cbR && !cbR.error ? cbMatrix(cbR) : null) : matrix(tab, r), t = r.total, a = r.assets;
+  const cbOk = tab === 'tienmatck' && cbR && !cbR.error;
+  const m = tab === 'tienmatck' ? null : matrix(tab, r), t = r.total, a = r.assets;
   const body = tab === 'kqkd' ? `<div class="card"><h2>${gi('table')} Báo cáo kết quả kinh doanh</h2><p class="muted" style="margin-top:-4px">Doanh thu − giá vốn = lãi gộp; lãi gộp − chi phí vận hành = lãi ròng. Giá vốn tự lấy từ kiểm kho (xuất dùng + hàng hủy đã duyệt).</p>${table(m)}
       <p class="muted" style="margin:10px 0 0">Mua hàng nhập kho trong kỳ: <b>${vnd(t.purchases)}</b>. Khoản này không cộng vào chi phí vì đã tính vào giá vốn khi hàng được xuất dùng.</p></div>`
     : tab === 'dongtien' ? `<div class="card"><h2>${gi('cash')} Báo cáo dòng tiền</h2><p class="muted" style="margin-top:-4px">Theo ngày thực thu, thực chi. Tách tiền mặt, ngân hàng và tài khoản chi tiêu.</p>${table(m)}
       <ul class="list" style="margin-top:12px"><li><div><b>Đã nạp vào TK chi tiêu trong kỳ</b><div class="muted">trừ ngân hàng của quán, ghi là chi phí mua hàng</div></div><b>${vnd(r.fund.nap_period)}</b></li><li><div><b>Số dư TK chi tiêu hiện tại</b></div><b>${vnd(r.fund.balance)}</b></li></ul></div>`
-    : tab === 'tienmatck' ? `<div class="card"><h2>${gi('wallet')} Bảng phụ Tiền mặt & Chuyển khoản (kế thừa 1 chiều từ Bảng chính)</h2>
-      <p class="muted" style="margin-top:-4px">Số dư Bảng phụ = Số dư Bảng chính + Tổng (Nạp − Rút + Điều chỉnh). Không làm thay đổi Doanh thu, Chi phí hay Bảng chính. <a href="#/tien-mat-ck">Mở sổ Nạp / Rút & Đối chiếu →</a></p>
-      ${cbLoading ? '<p class="muted">Đang tải số liệu Tiền mặt & CK…</p>' : cbR?.error ? `<div class="notice bad">${ic('alert')} ${esc(cbR.error)}</div>` : `${cbR?.kho_warn ? `<div class="notice bad">${ic('alert')} ${esc(cbR.kho_warn)}</div>` : ''}${table(m)}`}</div>`
+    : tab === 'tienmatck' ? `<div class="card"><h2>${gi('wallet')} Tiền mặt & Chuyển khoản</h2>
+      ${cbLoading ? '<p class="muted">Đang tải…</p>' : cbR?.error ? `<div class="notice bad">${ic('alert')} ${esc(cbR.error)}</div>` : `${cbR?.kho_warn ? `<div class="notice bad">${ic('alert')} ${esc(cbR.kho_warn)}</div>` : ''}${cbReportTable(cbR)}`}</div>`
     : `<div class="card"><h2>${gi('box')} Trị giá tồn kho (tự động theo kiểm kho chi nhánh)</h2>${table(m)}</div>
       ${r.debts ? `<div class="card"><h2>${gi('receipt')} Công nợ Kho Tổng (hiện tại, theo Kho Tổng)</h2><ul class="list"><li><div><b>Phải thu</b><div class="muted">khách còn nợ Kho</div></div><b>${vnd(r.debts.receivable)}</b></li><li><div><b>Phải trả</b><div class="muted">Kho còn nợ nhà cung cấp</div></div><b>${vnd(r.debts.payable)}</b></li><li class="sum"><div><b>Chênh lệch (phải thu − phải trả)</b></div><b>${v(r.debts.receivable - r.debts.payable)}</b></li></ul><p class="muted" style="margin:10px 0 0">Công nợ chưa cộng vào tổng tài sản bên dưới.</p></div>` : ''}
       <div class="card"><h2>${gi('cash')} Tài sản ghi nhận</h2><p class="muted" style="margin-top:-4px">Số dư đầu kỳ cộng các giao dịch từ ngày bắt đầu ghi sổ của từng chi nhánh${r.cols.some(c => !c.start_date) ? ' (chi nhánh chưa nhập số dư đầu kỳ thì tính từ 0)' : ''}.</p><ul class="list">
@@ -413,7 +409,7 @@ function paintBaoCao(el, r, cbR = null, cbLoading = false) {
         ${a.fund != null ? `<li><div><b>Tài khoản chi tiêu</b></div><b>${v(a.fund)}</b></li>` : ''}<li><div><b>Hàng tồn kho</b><div class="muted">theo giá nhập</div></div><b>${v(a.stock)}</b></li>
         <li class="sum"><div><b>Tổng tài sản ghi nhận</b></div><b>${a.stock == null ? '<span class="muted">Chưa có</span>' : vnd(a.cash + a.bank + (a.fund || 0) + a.stock)}</b></li></ul>
         ${r.debts ? '<p class="muted" style="margin:10px 0 0">Tiền bán hàng của Kho Tổng tính hoàn toàn là chuyển khoản, cộng vào tiền ngân hàng từ ngày bắt đầu ghi sổ của Kho (Kho Tổng chỉ cho xem tối đa 90 ngày gần nhất).</p>' : ''}</div>`;
-  el.innerHTML = `<div class="page-head"><div><h1>Báo cáo tài chính</h1><div class="upd">${dmyFull(r.from)} đến ${dmyFull(r.to)}</div></div><div class="row" style="flex:0 0 auto">${perSelect()}<button id="xl" ${!m ? 'disabled' : ''}>${ic('save')} Xuất Excel</button></div></div>
+  el.innerHTML = `<div class="page-head"><div><h1>Báo cáo tài chính</h1><div class="upd">${dmyFull(r.from)} đến ${dmyFull(r.to)}</div></div><div class="row" style="flex:0 0 auto">${perSelect()}<button id="xl" ${!(m || cbOk) ? 'disabled' : ''}>${ic('save')} Xuất Excel</button></div></div>
     ${!r.kho_ok ? `<div class="notice bad">${ic('alert')} ${esc(r.kho_error)}. Các dòng cần kiểm kho hiện "Chưa có".</div>` : ''}
     ${r.adjustments.length ? `<div class="card"><h2>${gi('alert')} Điều chỉnh số dư đầu kỳ</h2>${logHtml(r.adjustments)}</div>` : ''}
     <div class="tabs">${Object.entries(tabs).map(([k, l]) => `<button data-t="${k}" class="${k === tab ? 'on' : ''}">${l}</button>`).join('')}</div>${body}`;
@@ -424,12 +420,15 @@ function paintBaoCao(el, r, cbR = null, cbLoading = false) {
       const seq = painting;
       paintBaoCao(el, r, null, true);
       try { const data = await fetchCbReport(); if (seq === painting && tab === 'tienmatck') paintBaoCao(el, r, data, false); }
-      catch (e) { if (seq === painting && tab === 'tienmatck') paintBaoCao(el, r, { error: e.message || 'Không tải được dữ liệu Tiền mặt & CK' }, false); }
+      catch (e) { if (seq === painting && tab === 'tienmatck') paintBaoCao(el, r, { error: e.message || 'Không tải được dữ liệu' }, false); }
     } else {
       paintBaoCao(el, r, null, false);
     }
   });
-  $('#xl', el).onclick = () => m && xlsx(`bao-cao-${tab}-${r.from}_${r.to}.xlsx`, [sheet(tabs[tab].slice(0, 30), [['Chỉ tiêu', 'text'], ...m.cols.map(c => [c.name, 'money'])], m.rows.map(x => [x.label, ...x.vals.map(n => n ?? '')]))]);
+  $('#xl', el).onclick = () => {
+    if (cbOk) return xlsx(`bao-cao-tienmatck-${cbR.from}_${cbR.to}.xlsx`, [cbExcelSheet(cbR)]);
+    if (m) xlsx(`bao-cao-${tab}-${r.from}_${r.to}.xlsx`, [sheet(tabs[tab].slice(0, 30), [['Chỉ tiêu', 'text'], ...m.cols.map(c => [c.name, 'money'])], m.rows.map(x => [x.label, ...x.vals.map(n => n ?? '')]))]);
+  };
 }
 
 // ================= SỐ DƯ ĐẦU KỲ (chỉ quản lý chuỗi nhập và sửa) =================

@@ -320,8 +320,14 @@ export function createApp({ demo = false, syncSecret = '', khoUrl = 'https://ken
     if (ch) { conds.push('c.channel = ?'); args.push(ch); }
     if (kd) { conds.push('c.kind = ?'); args.push(kd); }
     if (rc) { conds.push('c.reconciled = ?'); args.push(rc); }
-    const [mainAll, cbAllRows, rows, periodAgg, logs] = await Promise.all([
+    const [mainAll, mainPerRows, cbAllRows, rows, periodAgg, logs] = await Promise.all([
       mainBalancesByBranch(q, allIds, t, khoC.daily),
+      q(`select
+          coalesce((select sum(cash) from tc_revenue where branch_id in (${list}) and date between ? and ? ${SINCE('tc_revenue')}), 0) rc,
+          coalesce((select sum(transfer) from tc_revenue where branch_id in (${list}) and date between ? and ? ${SINCE('tc_revenue')}), 0) rb,
+          coalesce((select sum(amount) from tc_expenses where branch_id in (${list}) and method = 'tienmat' and date between ? and ? ${SINCE('tc_expenses')}), 0) ec,
+          coalesce((select sum(amount) from tc_expenses where branch_id in (${list}) and method = 'chuyenkhoan' and date between ? and ? ${SINCE('tc_expenses')}), 0) eb`,
+        from, to, from, to, from, to, from, to),
       q(`select branch_id, channel, coalesce(sum(case when kind = 'nap' then amount when kind = 'rut' then -amount else amount end), 0) v
         from tc_cashbank where branch_id in (${allList}) and date <= ? ${SINCE('tc_cashbank')} group by branch_id, channel`, t),
       q(`select c.*, b.name branch, u.name by_name, ru.name rec_by_name, uu.name upd_by_name
@@ -334,6 +340,12 @@ export function createApp({ demo = false, syncSecret = '', khoUrl = 'https://ken
         from tc_cashbank_log l left join tc_branches b on b.id = l.branch_id left join tc_users u on u.id = l.user_id
         where l.branch_id in (${list}) order by l.id desc limit 40`),
     ]);
+    const mp = mainPerRows[0] || {};
+    let khoPerAuto = 0;
+    if (khoC.daily && ids.includes(KHOTONG.id)) {
+      const kst = mainAll.get(KHOTONG.id)?.start_date || '';
+      for (const [d, x] of khoC.daily) if (d >= from && d <= to && d >= kst) khoPerAuto += Math.round(x || 0);
+    }
     const cbMap = new Map(allIds.map(id => [id, { cash: 0, bank: 0 }]));
     for (const r of cbAllRows) {
       const m = cbMap.get(r.branch_id);
@@ -351,6 +363,8 @@ export function createApp({ demo = false, syncSecret = '', khoUrl = 'https://ken
     }
     const summary = {
       main_cash, main_bank, main_total: main_cash + main_bank,
+      main_rev_cash: Number(mp.rc) || 0, main_rev_bank: (Number(mp.rb) || 0) + khoPerAuto,
+      main_out_cash: Number(mp.ec) || 0, main_out_bank: Number(mp.eb) || 0,
       cb_delta_cash, cb_delta_bank, cb_delta_total: cb_delta_cash + cb_delta_bank,
       adj_cash: main_cash + cb_delta_cash, adj_bank: main_bank + cb_delta_bank, adj_total: main_cash + main_bank + cb_delta_cash + cb_delta_bank,
       period_nap_cash: 0, period_rut_cash: 0, period_adj_cash: 0,
@@ -396,10 +410,10 @@ export function createApp({ demo = false, syncSecret = '', khoUrl = 'https://ken
       const mb = mainMap.get(b.id) || { cash: 0, bank: 0 }, cb = cumMap.get(b.id) || { cash: 0, bank: 0 };
       const c = {
         id: b.id, name: b.name,
-        main_cash: mb.cash, main_bank: mb.bank,
+        main_cash: mb.cash, main_bank: mb.bank, main_total: mb.cash + mb.bank,
         nap_cash: 0, rut_cash: 0, adj_cash_p: 0, cb_cash: cb.cash, adj_cash: mb.cash + cb.cash,
         nap_bank: 0, rut_bank: 0, adj_bank_p: 0, cb_bank: cb.bank, adj_bank: mb.bank + cb.bank,
-        adj_total: mb.cash + cb.cash + mb.bank + cb.bank,
+        cb_total: cb.cash + cb.bank, adj_total: mb.cash + cb.cash + mb.bank + cb.bank,
         cnt_chua: 0, cnt_khop: 0, cnt_lech: 0,
       };
       for (const r of cbPerRows) {
@@ -417,10 +431,10 @@ export function createApp({ demo = false, syncSecret = '', khoUrl = 'https://ken
     const sum = k => cols.reduce((s, x) => s + (x[k] || 0), 0);
     const total = {
       id: 0, name: 'Tổng',
-      main_cash: sum('main_cash'), main_bank: sum('main_bank'),
+      main_cash: sum('main_cash'), main_bank: sum('main_bank'), main_total: sum('main_total'),
       nap_cash: sum('nap_cash'), rut_cash: sum('rut_cash'), adj_cash_p: sum('adj_cash_p'), cb_cash: sum('cb_cash'), adj_cash: sum('adj_cash'),
       nap_bank: sum('nap_bank'), rut_bank: sum('rut_bank'), adj_bank_p: sum('adj_bank_p'), cb_bank: sum('cb_bank'), adj_bank: sum('adj_bank'),
-      adj_total: sum('adj_total'),
+      cb_total: sum('cb_total'), adj_total: sum('adj_total'),
       cnt_chua: sum('cnt_chua'), cnt_khop: sum('cnt_khop'), cnt_lech: sum('cnt_lech'),
     };
     return { from: p.from, to: p.to, kho_warn: khoC.warn, cols, total };
