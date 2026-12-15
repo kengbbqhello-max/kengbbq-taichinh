@@ -178,9 +178,9 @@ async function chiPhi(el, signal) {
 }
 
 // ================= TIỀN MẶT & CHUYỂN KHOẢN (TỔNG, Kế Toán & Quản lý chi nhánh) =================
-const CB_PERIODS = { 7: '7 ngày gần nhất', 30: '30 ngày gần nhất', 90: '90 ngày gần nhất', thang: 'Tháng này', custom: 'Tùy chọn ngày' };
-const cbFl = { period: localStorage.getItem('tc-cb-period') || '30', from: '', to: '', channel: '', kind: '', sub: 'tx' };
-if (!CB_PERIODS[cbFl.period]) cbFl.period = '30';
+const CB_PERIODS = { all: 'Lũy kế', today: 'Hôm nay', 7: '7 ngày gần nhất', thang: 'Tháng này', custom: 'Tùy chọn ngày' };
+const cbFl = { period: localStorage.getItem('tc-cb-period') || 'all', from: '', to: '', channel: '', kind: '', sub: 'tx' };
+if (!CB_PERIODS[cbFl.period]) cbFl.period = 'all';
 const CB_CH = { tienmat: 'TM', chuyenkhoan: 'CK' };
 const CB_CH_FULL = { tienmat: 'Tiền mặt', chuyenkhoan: 'Chuyển khoản' };
 const CB_KIND = { nap: 'Chuyển vào', rut: 'Chuyển ra', dieuchinh: 'Điều chỉnh' };
@@ -189,12 +189,14 @@ const splitPct = (a, b) => { const pA = Math.max(0, a || 0), pB = Math.max(0, b 
 const diffTag = n => n ? ` <small class="${n > 0 ? 'plus' : 'minus'}">(${svnd(n)})</small>` : '';
 function cbRange() {
   const t = today();
+  if (cbFl.period === 'all') return { mode: 'all' };
+  if (cbFl.period === 'today') return { from: t, to: t };
   if (cbFl.period === 'custom') {
-    if (!cbFl.from) cbFl.from = addDays(t, -29);
+    if (!cbFl.from) cbFl.from = addDays(t, -6);
     if (!cbFl.to) cbFl.to = t;
     return { from: cbFl.from, to: cbFl.to };
   }
-  const from = cbFl.period === 'thang' ? t.slice(0, 8) + '01' : addDays(t, -((Number(cbFl.period) || 30) - 1));
+  const from = cbFl.period === 'thang' ? t.slice(0, 8) + '01' : addDays(t, -((Number(cbFl.period) || 7) - 1));
   return { from, to: t };
 }
 
@@ -245,7 +247,7 @@ function openCbAdjustBal(data, done) {
   const renderPv = () => {
     const inf = infoOf(), act = smv($('#act', f)), diff = act - inf.adj;
     $('#pv', f).innerHTML = `<div><span class="muted">Doanh thu</span><b>${vnd(inf.main)}</b></div>
-      <div><span class="muted">Thực tế hiện tại</span><b>${vnd(inf.adj)}</b></div>
+      <div><span class="muted">Số dư lũy kế hiện tại</span><b>${vnd(inf.adj)}</b></div>
       <div class="cb-diff"><span>Chênh lệch</span><b class="${diff > 0 ? 'plus' : diff < 0 ? 'minus' : 'pos'}">${svnd(diff)}</b></div>`;
     $('#r', f).required = diff !== 0;
   };
@@ -279,16 +281,27 @@ function openCbAdjustRow(row, done) {
 
 async function tienMatCk(el, signal) {
   const rng = cbRange();
-  const qs = new URLSearchParams({ from: rng.from, to: rng.to });
+  const qs = new URLSearchParams(rng.mode === 'all' ? { mode: 'all' } : { from: rng.from, to: rng.to });
   if (cbFl.channel) qs.set('channel', cbFl.channel);
   if (cbFl.kind) qs.set('kind', cbFl.kind);
   const d = await api('/api/cashbank?' + qs.toString(), { signal }), s = d.summary;
-  const pM = splitPct(s.period_main_cash, s.period_main_bank), pS = splitPct(s.period_adj_cash_bal, s.period_adj_bank_bal);
+  const isAll = d.mode === 'all';
+  const mCash = isAll ? s.main_cash : s.period_main_cash;
+  const mBank = isAll ? s.main_bank : s.period_main_bank;
+  const mTot = isAll ? s.main_total : s.period_main_total;
+  const aCash = isAll ? s.adj_cash : s.period_adj_cash_bal;
+  const aBank = isAll ? s.adj_bank : s.period_adj_bank_bal;
+  const aTot = isAll ? s.adj_total : s.period_adj_total;
+  const dCash = isAll ? s.cb_delta_cash : s.period_cb_cash;
+  const dBank = isAll ? s.cb_delta_bank : s.period_cb_bank;
+  const dTot = isAll ? s.cb_delta_total : s.period_cb_total;
+  const pM = splitPct(mCash, mBank), pS = splitPct(aCash, aBank);
   const swapTot = s.period_swap_total ?? ((s.period_nap_cash || 0) + (s.period_nap_bank || 0)), adjTot = (s.period_adj_cash || 0) + (s.period_adj_bank || 0);
   const logList = d.log.filter(l => l.action !== 'reconcile_row');
   const kindCls = k => k === 'nap' ? 'ok' : k === 'rut' ? 'bad' : 'warn';
   const cbPerSel = `<select id="cbPer" aria-label="Kỳ lọc">${Object.entries(CB_PERIODS).map(([k, l]) => `<option value="${k}" ${k === cbFl.period ? 'selected' : ''}>${l}</option>`).join('')}</select>`;
-  el.innerHTML = `<div class="page-head"><div><h1>Tiền mặt & Chuyển khoản</h1><div class="upd">${dmyFull(d.from)} đến ${dmyFull(d.to)}</div></div><div class="row cb-actions" style="flex:0 0 auto">${cbPerSel}<button id="btnAdjBal">Điều chỉnh số dư</button><button class="primary" id="btnSwapCb">${ic('arrow')} Chuyển TM ↔ CK</button></div></div>
+  const rangeLabel = isAll ? `Lũy kế đến ${dmyFull(d.to)}` : (d.from === d.to ? dmyFull(d.to) : `${dmyFull(d.from)} đến ${dmyFull(d.to)}`);
+  el.innerHTML = `<div class="page-head"><div><h1>Tiền mặt & Chuyển khoản</h1><div class="upd">${rangeLabel}</div></div><div class="row cb-actions" style="flex:0 0 auto">${cbPerSel}<button id="btnAdjBal">Điều chỉnh số dư</button><button class="primary" id="btnSwapCb">${ic('arrow')} Chuyển TM ↔ CK</button></div></div>
     ${cbFl.period === 'custom' ? `<div class="cb-dates"><label>Từ <input id="ff" type="date" value="${d.from}" max="${today()}"></label><label>Đến <input id="ft" type="date" value="${d.to}" max="${today()}"></label></div>` : ''}
     ${d.kho_warn ? `<div class="notice bad">${ic('alert')} ${esc(d.kho_warn)}</div>` : ''}
     <div class="cb-pair">
@@ -296,23 +309,23 @@ async function tienMatCk(el, signal) {
         <div class="cb-head"><h2>${gi('cash')} Doanh thu</h2><span class="muted">TM ${pM}% · CK ${100 - pM}%</span></div>
         <div class="split"><i style="width:${pM}%;background:#6fa8e0"></i><i style="width:${100 - pM}%;background:#12315f"></i></div>
         <ul class="list">
-          <li><div><b>Tiền mặt</b></div><b>${v(s.period_main_cash)}</b></li>
-          <li><div><b>Chuyển khoản</b></div><b>${v(s.period_main_bank)}</b></li>
+          <li><div><b>Tiền mặt</b></div><b>${v(mCash)}</b></li>
+          <li><div><b>Chuyển khoản</b></div><b>${v(mBank)}</b></li>
           <li><div class="muted">Thu (TM / CK)</div><span>${vnd(s.main_rev_cash)} / ${vnd(s.main_rev_bank)}</span></li>
           <li><div class="muted">Chi (TM / CK)</div><span>${vnd(s.main_out_cash)} / ${vnd(s.main_out_bank)}</span></li>
           <li><div class="muted">Chi từ TK chi tiêu</div><span>${vnd(s.main_out_fund)}</span></li>
-          <li class="sum"><div><b>Tổng cộng</b></div><b>${v(s.period_main_total)}</b></li>
+          <li class="sum"><div><b>Tổng cộng</b></div><b>${v(mTot)}</b></li>
         </ul>
       </div>
       <div class="card cb-actual">
         <div class="cb-head"><h2>${gi('wallet')} Thực tế</h2><span class="muted">TM ${pS}% · CK ${100 - pS}%</span></div>
         <div class="split"><i style="width:${pS}%;background:#6fa8e0"></i><i style="width:${100 - pS}%;background:#12315f"></i></div>
         <ul class="list">
-          <li><div><b>Tiền mặt</b></div><b>${v(s.period_adj_cash_bal)}${diffTag(s.period_cb_cash)}</b></li>
-          <li><div><b>Chuyển khoản</b></div><b>${v(s.period_adj_bank_bal)}${diffTag(s.period_cb_bank)}</b></li>
+          <li><div><b>Tiền mặt</b></div><b>${v(aCash)}${diffTag(dCash)}</b></li>
+          <li><div><b>Chuyển khoản</b></div><b>${v(aBank)}${diffTag(dBank)}</b></li>
           <li><div class="muted">Chuyển TM ↔ CK</div><span>${vnd(swapTot)}</span></li>
           <li><div class="muted">Điều chỉnh</div><span>${svnd(adjTot)}</span></li>
-          <li class="sum"><div><b>Tổng cộng</b></div><b>${v(s.period_adj_total)}${diffTag(s.period_cb_total)}</b></li>
+          <li class="sum"><div><b>Tổng cộng</b></div><b>${v(aTot)}${diffTag(dTot)}</b></li>
         </ul>
       </div>
     </div>
@@ -333,7 +346,7 @@ async function tienMatCk(el, signal) {
   $('#cbPer', el).onchange = e => {
     cbFl.period = e.target.value;
     localStorage.setItem('tc-cb-period', cbFl.period);
-    if (cbFl.period === 'custom' && (!cbFl.from || !cbFl.to)) { cbFl.from = d.from; cbFl.to = d.to; }
+    if (cbFl.period === 'custom' && (!cbFl.from || !cbFl.to)) { cbFl.from = d.from || addDays(today(), -6); cbFl.to = d.to || today(); }
     again();
   };
   if ($('#ff', el)) {

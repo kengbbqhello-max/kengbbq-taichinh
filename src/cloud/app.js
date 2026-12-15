@@ -315,9 +315,10 @@ export function createApp({ demo = false, syncSecret = '', khoUrl = 'https://ken
 
   R('GET', '/api/cashbank', cbGuard(async ({ user, req, query }) => {
     needCashBank(user);
-    const t = todayStr();
-    let from = query.from ? date(query.from) : addDays(t, -29), to = query.to ? date(query.to) : t;
-    if (from > to) [from, to] = [to, from];
+    const t = todayStr(), isAll = query.mode === 'all';
+    let from = isAll ? '' : (query.from ? date(query.from) : addDays(t, -29));
+    let to = isAll ? t : (query.to ? date(query.to) : t);
+    if (!isAll && from > to) [from, to] = [to, from];
     const ch = CB_CHANNELS.has(query.channel) ? query.channel : '';
     const kd = query.kind === 'chuyen' ? 'chuyen' : (CB_KINDS.has(query.kind) ? query.kind : '');
     const rc = CB_RECS.has(query.reconciled) ? query.reconciled : '';
@@ -325,20 +326,24 @@ export function createApp({ demo = false, syncSecret = '', khoUrl = 'https://ken
     const allIds = mine.map(b => b.id);
     const khoC = await loadKhoCum([...new Set([...ids, ...allIds])], t);
     const list = inList(ids), allList = inList(allIds);
-    const conds = [`c.branch_id in (${list})`, 'c.date between ? and ?'], args = [from, to];
+    const conds = [`c.branch_id in (${list})`, isAll ? 'c.date <= ?' : 'c.date between ? and ?'];
+    const args = isAll ? [to] : [from, to];
     if (ch) { conds.push('c.channel = ?'); args.push(ch); }
     if (kd === 'chuyen') conds.push("c.kind in ('nap', 'rut')");
     else if (kd) { conds.push('c.kind = ?'); args.push(kd); }
     if (rc) { conds.push('c.reconciled = ?'); args.push(rc); }
+    const dCond = isAll ? 'date <= ?' : 'date between ? and ?';
+    const dArgs = isAll ? [to, to, to, to, to] : [from, to, from, to, from, to, from, to, from, to];
+    const aggArgs = isAll ? [to] : [from, to];
     const [mainAll, mainPerRows, cbAllRows, rows, periodAgg, logs] = await Promise.all([
       mainBalancesByBranch(q, allIds, t, khoC.daily),
       q(`select
-          coalesce((select sum(cash) from tc_revenue where branch_id in (${list}) and date between ? and ? ${SINCE('tc_revenue')}), 0) rc,
-          coalesce((select sum(transfer) from tc_revenue where branch_id in (${list}) and date between ? and ? ${SINCE('tc_revenue')}), 0) rb,
-          coalesce((select sum(amount) from tc_expenses where branch_id in (${list}) and method = 'tienmat' and date between ? and ? ${SINCE('tc_expenses')}), 0) ec,
-          coalesce((select sum(amount) from tc_expenses where branch_id in (${list}) and method = 'chuyenkhoan' and date between ? and ? ${SINCE('tc_expenses')}), 0) eb,
-          coalesce((select sum(amount) from tc_expenses where branch_id in (${list}) and method = 'tkchitieu' and date between ? and ? ${SINCE('tc_expenses')}), 0) ef`,
-        from, to, from, to, from, to, from, to, from, to),
+          coalesce((select sum(cash) from tc_revenue where branch_id in (${list}) and ${dCond} ${SINCE('tc_revenue')}), 0) rc,
+          coalesce((select sum(transfer) from tc_revenue where branch_id in (${list}) and ${dCond} ${SINCE('tc_revenue')}), 0) rb,
+          coalesce((select sum(amount) from tc_expenses where branch_id in (${list}) and method = 'tienmat' and ${dCond} ${SINCE('tc_expenses')}), 0) ec,
+          coalesce((select sum(amount) from tc_expenses where branch_id in (${list}) and method = 'chuyenkhoan' and ${dCond} ${SINCE('tc_expenses')}), 0) eb,
+          coalesce((select sum(amount) from tc_expenses where branch_id in (${list}) and method = 'tkchitieu' and ${dCond} ${SINCE('tc_expenses')}), 0) ef`,
+        ...dArgs),
       q(`select branch_id, channel, coalesce(sum(case when kind = 'nap' then amount when kind = 'rut' then -amount else amount end), 0) v
         from tc_cashbank where branch_id in (${allList}) and date <= ? ${SINCE('tc_cashbank')} group by branch_id, channel`, t),
       q(`select c.*, b.name branch, u.name by_name, ru.name rec_by_name, uu.name upd_by_name
@@ -346,7 +351,7 @@ export function createApp({ demo = false, syncSecret = '', khoUrl = 'https://ken
         left join tc_users u on u.id = c.user_id left join tc_users ru on ru.id = c.reconciled_by left join tc_users uu on uu.id = c.updated_by
         where ${conds.join(' and ')} order by c.date desc, c.id desc limit 400`, ...args),
       q(`select channel, kind, reconciled, coalesce(sum(amount), 0) amt, count(*)::int cnt
-        from tc_cashbank where branch_id in (${list}) and date between ? and ? ${SINCE('tc_cashbank')} group by channel, kind, reconciled`, from, to),
+        from tc_cashbank where branch_id in (${list}) and ${dCond} ${SINCE('tc_cashbank')} group by channel, kind, reconciled`, ...aggArgs),
       q(`select l.*, b.name branch, u.name by_name
         from tc_cashbank_log l left join tc_branches b on b.id = l.branch_id left join tc_users u on u.id = l.user_id
         where l.branch_id in (${list}) order by l.id desc limit 40`),
@@ -355,7 +360,7 @@ export function createApp({ demo = false, syncSecret = '', khoUrl = 'https://ken
     let khoPerAuto = 0;
     if (khoC.daily && ids.includes(KHOTONG.id)) {
       const kst = mainAll.get(KHOTONG.id)?.start_date || '';
-      for (const [d, x] of khoC.daily) if (d >= from && d <= to && d >= kst) khoPerAuto += Math.round(x || 0);
+      for (const [d, x] of khoC.daily) if ((isAll || d >= from) && d <= to && d >= kst) khoPerAuto += Math.round(x || 0);
     }
     const cbMap = new Map(allIds.map(id => [id, { cash: 0, bank: 0 }]));
     for (const r of cbAllRows) {
@@ -406,7 +411,7 @@ export function createApp({ demo = false, syncSecret = '', khoUrl = 'https://ken
     summary.period_adj_bank_bal = summary.period_main_bank + summary.period_cb_bank;
     summary.period_adj_total = summary.period_adj_cash_bal + summary.period_adj_bank_bal;
     return {
-      from, to, kho_warn: khoC.warn, summary, by_branch,
+      mode: isAll ? 'all' : 'range', from, to, kho_warn: khoC.warn, summary, by_branch,
       rows: rows.map(r => ({ ...r, amount: Number(r.amount) || 0, delta: cbDeltaOf(r.kind, Number(r.amount) || 0) })),
       log: logs.map(l => ({ ...l, old_amount: l.old_amount == null ? null : Number(l.old_amount), new_amount: l.new_amount == null ? null : Number(l.new_amount), diff: l.diff == null ? null : Number(l.diff) })),
     };

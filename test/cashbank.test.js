@@ -302,6 +302,20 @@ test('Bộ lọc ngày: tính ròng đúng theo from..to trên cả /api/cashban
     assert.equal(rInv.to, d0);
     assert.equal(rInv.summary.period_main_cash, 2000000);
 
+    // Chế độ Lũy kế (mode=all): bao gồm toàn bộ d10 + d0, trả mode='all', from='', và đủ cả 4 phiếu
+    const rAll = (await admin('GET', '/api/cashbank?mode=all')).data;
+    assert.equal(rAll.mode, 'all');
+    assert.equal(rAll.from, '');
+    assert.equal(rAll.to, d0);
+    assert.equal(rAll.summary.main_cash, 6000000);
+    assert.equal(rAll.summary.main_bank, 2500000);
+    assert.equal(rAll.summary.adj_cash, 5200000);
+    assert.equal(rAll.summary.adj_bank, 3300000);
+    assert.equal(rAll.summary.main_rev_cash, 7000000);
+    assert.equal(rAll.summary.main_out_cash, 1000000);
+    assert.equal(rAll.summary.period_swap_total, 1200000);
+    assert.equal(rAll.rows.length, 4);
+
     // Tab 4 Báo cáo (/api/cashbank/report): period=7 chỉ gồm d0, period=30 gồm cả d10 + d0
     const rep7 = (await admin('GET', '/api/cashbank/report?period=7')).data;
     assert.equal(rep7.cols[0].main_cash, 2000000);
