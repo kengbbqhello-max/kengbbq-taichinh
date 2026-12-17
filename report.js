@@ -102,7 +102,15 @@ export function financeSummary({ q, branches, today, days, branch, kho }) {
   if (t.net != null && t.net < 0) alerts.push({ level: 'bad', text: `Lãi ròng ${days} ngày đang âm (${r0(t.net).toLocaleString('vi-VN')} ₫)` });
   if (!r.kho_ok) alerts.push({ level: 'warn', text: r.kho_error });
   const k = (label, value, fmt) => ({ label, value: typeof value === 'number' ? r0(value) : value, ...(fmt ? { fmt } : {}) });
-  return { site: 'taichinh', alerts,
+  // Số thô cho mục Nhận định của Dashboard Tổng: kỳ này và kỳ liền trước cùng độ dài (kỳ trước chưa có giá vốn vì KIỂM KHO CN chỉ trả N ngày gần nhất; Kho Tổng không có doanh thu kỳ trước).
+  // Kỳ trước chỉ cần doanh thu, chi phí và lương: 2 truy vấn gọn thay vì chạy lại cả buildReport (8 truy vấn).
+  const plist = (ids.length ? ids : [0]).join(','), pfrom = addDays(from, -days), pto = addDays(from, -1), inCats = [...VAR_CATS, ...OP_CATS].map(c => "'" + c + "'").join(',');
+  const [prevRev, prevExp] = [q(`select branch_id b, sum(cash + transfer) v from revenue where branch_id in (${plist}) and date between ? and ? ${SINCE('revenue')} group by branch_id`, pfrom, pto),
+    q(`select branch_id b, sum(amount) a, sum(case when cat = 'Lương & phụ cấp' then amount else 0 end) l from expenses where branch_id in (${plist}) and date between ? and ? ${SINCE('expenses')} and cat in (${inCats}) group by branch_id`, pfrom, pto)];
+  const pr = new Map(prevRev.map(r => [r.b, r.v])), pe = new Map(prevExp.map(r => [r.b, r]));
+  const insights = { days, cur: r.cols.map(c => ({ id: c.id, name: c.name, revenue: r0(c.revenue), cogs_ok: !!c.cogs_ok, used: r0(c.cogs_used), waste: r0(c.cogs_waste), labor: r0(c.ops['Lương & phụ cấp']), opex: r0(c.op_total), net: c.net == null ? null : r0(c.net) })),
+    prev: r.cols.map(c => ({ id: c.id, revenue: c.id === KHOTONG.id ? null : r0(pr.get(c.id)), opex: r0(pe.get(c.id)?.a), labor: r0(pe.get(c.id)?.l) })) };
+  return { site: 'taichinh', alerts, insights,
     kpis: [k(`Doanh thu (${days} ngày)`, t.revenue, 'vnd'), k('Tiền mặt', t.rev_cash, 'vnd'), k('Chuyển khoản', t.rev_transfer, 'vnd'), k('Chi phí (tính vào lãi)', t.op_total, 'vnd'),
       t.gross == null ? { label: 'Lãi gộp', value: 'Chưa có' } : k('Lãi gộp', t.gross, 'vnd'), t.net == null ? { label: 'Lãi ròng', value: 'Chưa có' } : k('Lãi ròng', t.net, 'vnd'),
       t.stock == null ? { label: 'Trị giá tồn kho', value: 'Chưa có' } : k('Trị giá tồn kho', t.stock, 'vnd'), k('Số dư TK chi tiêu', r.fund.balance, 'vnd')],

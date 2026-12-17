@@ -149,3 +149,16 @@ test('TK chi tiêu tách riêng từng chi nhánh: nạp bên này không cộng
   const all = (await admin('GET', '/api/fund')).data; assert.equal(all.balance, 3000000); assert.deepEqual(all.by_branch.filter(b => b.name !== 'Kho Tổng').map(b => b.balance), [3000000, 0]);
   close();
 });
+
+test('Nhận định: insights kỳ trước = doanh thu, chi phí và lương của kỳ liền trước cùng độ dài', async () => {
+  const { base, as, close } = await boot(); const ql1 = await as('ql1'), h = { 'x-sync-secret': 's' };
+  const d = n => new Date(Date.now() + 7 * 3600e3 - n * 86400e3).toISOString().slice(0, 10); // 10 ngày trước nằm trong kỳ trước của 7 ngày (ngày 8 đến 14)
+  assert.equal((await ql1('POST', '/api/revenue', { date: d(10), cash: 300, transfer: 200 })).status, 200);
+  assert.equal((await ql1('POST', '/api/costs', { date: d(10), cat: 'Lương & phụ cấp', amount: 100000, method: 'tienmat' })).status, 200);
+  assert.equal((await ql1('POST', '/api/costs', { date: d(10), cat: 'Mua hàng nhập kho', amount: 777, method: 'tienmat' })).status, 200); // nhập kho không tính vào chi phí
+  assert.equal((await ql1('POST', '/api/revenue', { date: d(20), cash: 999, transfer: 0 })).status, 200); // ngoài kỳ trước
+  const s = await (await fetch(base + '/internal/summary?days=7', { headers: h })).json();
+  const mine = s.insights.prev.find(x => x.revenue === 500); assert.ok(mine, JSON.stringify(s.insights.prev)); assert.equal(mine.labor, 100000); assert.equal(mine.opex, 100000);
+  assert.ok(s.insights.cur.every(c => 'revenue' in c && 'labor' in c && 'used' in c)); assert.equal(s.insights.days, 7);
+  close();
+});
