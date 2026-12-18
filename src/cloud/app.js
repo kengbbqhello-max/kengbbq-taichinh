@@ -7,9 +7,10 @@
 //   node server.js --demo    → dữ liệu mẫu trong bộ nhớ
 import crypto from 'node:crypto';
 import { AsyncLocalStorage } from 'node:async_hooks';
-import { buildReport, financeSummary, fetchKho, fetchKhoDirect, fetchTongCached, fundBalance, fundBalancesByBranch, mainBalancesByBranch, readTongDirect, SINCE, periodRange, addDays, CATS, KHOTONG, MUA_CATS, CHITIEU_CATS, OP_CATS, METHODS, NAP, KHO } from './report.js';
+import { buildReport, loadReportData, financeSummary, fetchKho, fetchKhoDirect, fetchTongCached, fundBalance, fundBalancesByBranch, mainBalancesByBranch, readTongDirect, SINCE, periodRange, addDays, CATS, KHOTONG, MUA_CATS, CHITIEU_CATS, OP_CATS, METHODS, NAP, KHO } from './report.js';
 import { verifySsoWeb, ssoFail } from './sso.js';
 import { edgeCacheJson } from './pg.js';
+import { signSession, verifySession, markRevoked, cookieStr } from './session-cookie.js';
 
 
 class HttpError extends Error { constructor(status, message) { super(message); this.status = status; } }
@@ -27,7 +28,9 @@ const USERNAME = /^[a-z0-9._-]{3,30}$/;
 export const ROLES = ['quanly', 'leader', 'ketoan']; // ketoan = Kế Toán: không gắn chi nhánh, TỔNG phân chi nhánh được xem và nhập (bảng grants)
 const BACK_DAYS = 62; // chỉ cho nhập lùi tối đa ~2 tháng, tránh sửa số của kỳ đã chốt từ lâu
 
-export function createApp({ demo = false, syncSecret = '', khoUrl = 'https://kengbbq-kiemkho.pages.dev', khoTongUrl = 'https://kengbbq-tongkho.pages.dev', fetchFn, directPg = false } = {}) {
+export function createApp({ demo = false, syncSecret = '', sessionSecret = '', khoUrl = 'https://kengbbq-kiemkho.pages.dev', khoTongUrl = 'https://kengbbq-tongkho.pages.dev', fetchFn, directPg = false } = {}) {
+  const scSecret = sessionSecret || syncSecret;
+  const SC_SCOPE = 'tc';
   const als = new AsyncLocalStorage(), cur = () => als.getStore().db;
   const q = (sql, ...a) => cur().all(sql, ...a), q1 = (sql, ...a) => cur().get(sql, ...a);
   const ID_TABLES = new Set(['tc_users', 'tc_revenue', 'tc_expenses', 'tc_fund', 'tc_opening_log', 'tc_cashbank', 'tc_cashbank_log']);
@@ -45,19 +48,39 @@ export function createApp({ demo = false, syncSecret = '', khoUrl = 'https://ken
 
   // ---------- phiên đăng nhập, quyền ----------
   const parseCookie = h => Object.fromEntries(String(h || '').split(';').map(s => s.trim().split('=')).filter(x => x[0]).map(([k, ...v]) => [k, v.join('=')]));
-  const userFrom = async req => { const t = parseCookie(req.headers.cookie).sid_tc; return t ? await q1('select u.* from tc_sessions s join tc_users u on u.id = s.user_id where s.token = ? and u.active = 1', t) : null; };
+  const slimUser = u => ({ id: u.id, username: u.username, name: u.name, role: u.role, branch_id: u.branch_id ?? null });
+  const userFrom = async (req, { forceDb = false, hdr = null } = {}) => {
+    const ck = parseCookie(req.headers.cookie), t = ck.sid_tc, sc = ck.sc_tc;
+    if (!t) return null;
+    if (!forceDb && scSecret && sc) {
+      const cached = await verifySession(scSecret, SC_SCOPE, t, sc);
+      if (cached) return cached;
+    }
+    const u = await q1('select u.* from tc_sessions s join tc_users u on u.id = s.user_id where s.token = ? and u.active = 1', t);
+    if (u && scSecret && hdr) {
+      const sv = await signSession(scSecret, SC_SCOPE, t, slimUser(u), 180);
+      if (sv) {
+        hdr.append('Set-Cookie', `sid_tc=${t}; HttpOnly; SameSite=Lax; Path=/; Max-Age=${30 * 86400}`);
+        hdr.append('Set-Cookie', cookieStr('sc_tc', sv, { maxAge: 180 }));
+      }
+    } else if (!u && sc && hdr) {
+      hdr.append('Set-Cookie', cookieStr('sc_tc', '', { maxAge: 0 }));
+    }
+    return u;
+  };
   const pub = u => ({ id: u.id, username: u.username, name: u.name, role: u.role, branch_id: isAcc(u) ? null : (u.branch_id ?? null) });
   const activeBranches = async () => await q('select id, name, address from tc_branches where active = 1 order by id');
   const isChain = u => !u.branch_id && u.role === 'quanly';
   const isAcc = u => u.role === 'ketoan';
   const grantedIds = async u => (await q('select g.branch_id id from tc_grants g join tc_branches b on b.id = g.branch_id where g.user_id = ? and b.active = 1', u.id)).map(r => r.id);
-  const myBranches = async u => { const all = await activeBranches(); if (isAcc(u)) { const g = await grantedIds(u); return all.filter(b => g.includes(b.id)); } if (u.branch_id) return all.filter(b => b.id === u.branch_id); return all; }; // Kế Toán luôn theo tc_grants (bỏ qua branch_id cũ nếu có)
+  const myBranches = async u => { if (isAcc(u)) { const [all, g] = await Promise.all([activeBranches(), grantedIds(u)]); return all.filter(b => g.includes(b.id)); } const all = await activeBranches(); if (u.branch_id) return all.filter(b => b.id === u.branch_id); return all; }; // Kế Toán luôn theo tc_grants (bỏ qua branch_id cũ nếu có)
   const needMgr = u => { if (u.role === 'leader') throw bad('Leader chỉ nhập chi tiêu bằng tài khoản chi tiêu', 403); }; // doanh thu, lãi lỗ: quản lý và tổng
-  const scopeIds = async (user, req, query) => {
-    const all = (await myBranches(user)).map(b => b.id); if (user.branch_id && !isAcc(user)) return all;
+  const scopeFrom = (mine, user, req, query) => {
+    const all = mine.map(b => b.id); if (user.branch_id && !isAcc(user)) return all;
     const pick = String(req.headers['x-branch'] || query.branch || 'all'); if (pick === 'all') return all;
     const id = Number(pick); if (!all.includes(id)) throw bad('Chi nhánh không hợp lệ'); return [id];
   };
+  const scopeIds = async (user, req, query) => scopeFrom(await myBranches(user), user, req, query);
   const writeBranch = async user => { if (!user.branch_id || !await q1('select 1 from tc_branches where id = ? and active = 1', user.branch_id)) throw bad('Tài khoản tổng chỉ xem, hãy đăng nhập tài khoản của chi nhánh để nhập', 403); return user.branch_id; };
   // chi nhánh được ghi sổ: quản lý/leader theo tài khoản; Kế Toán chọn trong các chi nhánh được cấp; TỔNG chỉ khi chainOk (chi phí, nạp quỹ)
   const pickBranch = async (user, body, chainOk) => {
@@ -92,9 +115,14 @@ export function createApp({ demo = false, syncSecret = '', khoUrl = 'https://ken
     const u = await q1('select * from tc_users where username = ?', String(body.username ?? '').trim().toLowerCase());
     if (!u || !u.active || !await checkPw(String(body.password ?? ''), u.pass)) throw bad('Sai tên đăng nhập hoặc mật khẩu', 401);
     const token = crypto.randomBytes(24).toString('hex'); await run('insert into tc_sessions values (?, ?, ?)', token, u.id, now().toISOString());
-    res.setHeader('Set-Cookie', `sid_tc=${token}; HttpOnly; SameSite=Lax; Path=/; Max-Age=${30 * 86400}`); return { ok: true };
+    res.setHeader('Set-Cookie', `sid_tc=${token}; HttpOnly; SameSite=Lax; Path=/; Max-Age=${30 * 86400}`);
+    if (scSecret) {
+      const sv = await signSession(scSecret, SC_SCOPE, token, slimUser(u), 180);
+      if (sv) res.setHeader('Set-Cookie', cookieStr('sc_tc', sv, { maxAge: 180 }));
+    }
+    return { ok: true };
   }, true);
-  R('POST', '/api/auth/logout', async ({ req }, res) => { const t = parseCookie(req.headers.cookie).sid_tc; if (t) await run('delete from tc_sessions where token = ?', t); res.setHeader('Set-Cookie', 'sid_tc=; HttpOnly; Path=/; Max-Age=0'); return { ok: true }; }, true);
+  R('POST', '/api/auth/logout', async ({ req }, res) => { const t = parseCookie(req.headers.cookie).sid_tc; if (t) await run('delete from tc_sessions where token = ?', t); res.setHeader('Set-Cookie', 'sid_tc=; HttpOnly; Path=/; Max-Age=0'); res.setHeader('Set-Cookie', cookieStr('sc_tc', '', { maxAge: 0 })); return { ok: true }; }, true);
   R('GET', '/api/auth/me', async ({ user }) => ({ user: pub(user), chain: isChain(user), acc: isAcc(user), kho_id: KHOTONG.id, leader: user.role === 'leader', demo, cats: CATS, chitieu: CHITIEU_CATS, nap: NAP, mua: MUA_CATS, op: OP_CATS, methods: METHODS, branches: await myBranches(user) }));
   R('POST', '/api/auth/password', async ({ user, body }) => {
     if (!await checkPw(String(body.old_password ?? ''), user.pass)) throw bad('Mật khẩu hiện tại không đúng', 403); const n = String(body.new_password ?? ''); if (n.length < 6) throw bad('Mật khẩu mới tối thiểu 6 ký tự');
@@ -105,34 +133,42 @@ export function createApp({ demo = false, syncSecret = '', khoUrl = 'https://ken
   R('GET', '/api/report', async ({ user, req, query }) => {
     needMgr(user);
     const t = todayStr(), p = periodRange(['7', '30', '90', 'thang'].includes(query.period) ? query.period : '7', t);
-    const [ids, branches, ksRow] = await Promise.all([
-      scopeIds(user, req, query),
+    const [mine, branches, ksRow] = await Promise.all([
+      myBranches(user),
       activeBranches(),
       q1('select start_date s from tc_opening where branch_id = ?', KHOTONG.id),
     ]);
+    const ids = scopeFrom(mine, user, req, query);
     const ks = ksRow?.s, cumDays = ks ? Math.min(90, Math.max(1, Math.round((Date.parse(t) - Date.parse(ks)) / 86400e3) + 1)) : 90;
     const branch = ids.length === 1 ? ids[0] : 0;
     const needCum = ids.includes(KHOTONG.id) && cumDays !== p.days;
     const st = als.getStore();
-    let khoNow, khoCum = null;
-    if (directPg && !fetchFn) {
-      try {
-        khoNow = await fetchKhoDirect({ q, days: p.days, branch, today: t, wantTong: !!khoTongUrl, dailyDays: needCum ? cumDays : p.days });
-        const tongRow = khoNow.rows.get(KHOTONG.name);
-        khoCum = ids.includes(KHOTONG.id) ? (tongRow?.dailyFull || tongRow?.daily || null) : null;
-      } catch (e) {
-        if (e?.code !== '42P01') throw e;
+    const loadKho = async () => {
+      let khoNow, khoCum = null;
+      if (directPg && !fetchFn) {
+        try {
+          khoNow = await fetchKhoDirect({ q, days: p.days, branch, today: t, wantTong: !!khoTongUrl, dailyDays: needCum ? cumDays : p.days });
+          const tongRow = khoNow.rows.get(KHOTONG.name);
+          khoCum = ids.includes(KHOTONG.id) ? (tongRow?.dailyFull || tongRow?.daily || null) : null;
+        } catch (e) {
+          if (e?.code !== '42P01') throw e;
+        }
       }
-    }
-    if (!khoNow) {
-      let tongCum;
-      [khoNow, tongCum] = await Promise.all([
-        fetchKho(khoUrl, syncSecret, p.days, fetchFn, khoTongUrl, { request: st?.request, waitUntil: st?.waitUntil, branch }),
-        needCum && khoTongUrl ? fetchTongCached(khoTongUrl, syncSecret, cumDays, fetchFn, { request: st?.request, waitUntil: st?.waitUntil }).catch(() => null) : null,
-      ]);
-      khoCum = ids.includes(KHOTONG.id) ? (needCum ? tongCum?.daily : khoNow.rows.get(KHOTONG.name)?.daily) || null : null; // doanh thu Kho từ ngày bắt đầu ghi sổ đến nay, để cộng vào tiền ngân hàng
-    }
-    return { ...await buildReport({ q, branches, ids, from: p.from, to: p.to, today: t, kho: khoNow, khoCum }), period: query.period || '7', today: t };
+      if (!khoNow) {
+        let tongCum;
+        [khoNow, tongCum] = await Promise.all([
+          fetchKho(khoUrl, syncSecret, p.days, fetchFn, khoTongUrl, { request: st?.request, waitUntil: st?.waitUntil, branch }),
+          needCum && khoTongUrl ? fetchTongCached(khoTongUrl, syncSecret, cumDays, fetchFn, { request: st?.request, waitUntil: st?.waitUntil }).catch(() => null) : null,
+        ]);
+        khoCum = ids.includes(KHOTONG.id) ? (needCum ? tongCum?.daily : khoNow.rows.get(KHOTONG.name)?.daily) || null : null;
+      }
+      return { khoNow, khoCum };
+    };
+    const [{ khoNow, khoCum }, preloaded] = await Promise.all([
+      loadKho(),
+      loadReportData({ q, ids, from: p.from, to: p.to, today: t }),
+    ]);
+    return { ...await buildReport({ q, branches, ids, from: p.from, to: p.to, today: t, kho: khoNow, khoCum, preloaded }), period: query.period || '7', today: t };
   });
 
   // doanh thu: mỗi chi nhánh một dòng mỗi ngày, nhập lại cùng ngày thì ghi đè
@@ -189,24 +225,42 @@ export function createApp({ demo = false, syncSecret = '', khoUrl = 'https://ken
 
   // tài khoản chi tiêu (riêng từng chi nhánh): quán nạp tiền từ tài khoản ngân hàng (ghi là chi phí mua hàng "Nạp tiền chi tiêu"), leader và quản lý chi bằng chi tiêu
   R('GET', '/api/fund', async ({ user, req, query }) => {
-    const ids = await scopeIds(user, req, query), list = inList(ids);
+    const mine = await myBranches(user), ids = scopeFrom(mine, user, req, query), list = inList(ids);
     const t = todayStr(), from = query.from ? date(query.from) : addDays(t, -29), to = query.to ? date(query.to) : t, who = Number(query.user) || 0, uf = who ? ` and e.user_id = ${who}` : '', ff = who ? ` and f.user_id = ${who}` : '';
-    const [br, balMap, spentRows, napRows, napTot, spentTot, people] = await Promise.all([
-      activeBranches(),
-      fundBalancesByBranch(q, ids),
-      q(`select e.date, e.created_at, e.branch_id, e.cat, e.amount, e.note, e.user_id, u.name by_name, e.id from tc_expenses e left join tc_users u on u.id = e.user_id where e.method = 'tkchitieu' and e.branch_id in (${list}) and e.date between ? and ?${uf}`, from, to),
-      q(`select f.id, f.date, f.created_at, f.amount, f.note, f.user_id, e.branch_id, u.name by_name from tc_fund f left join tc_users u on u.id = f.user_id join tc_expenses e on e.id = f.exp_id where e.branch_id in (${list}) and f.date between ? and ?${ff}`, from, to),
-      q1(`select coalesce(sum(f.amount), 0) v from tc_fund f join tc_expenses e on e.id = f.exp_id where e.branch_id in (${list})`),
-      q1(`select coalesce(sum(amount), 0) v from tc_expenses where method = 'tkchitieu' and branch_id in (${list})`),
-      q(`select distinct u.id, u.name from tc_users u where u.id in (select user_id from tc_expenses where branch_id in (${list}) and (method = 'tkchitieu' or cat = ?)) order by u.name`, NAP),
+    const [meta, lists] = await Promise.all([
+      q1(`with
+        br as (select id, name from tc_branches where active = 1 order by id),
+        bal as (
+          select branch_id, coalesce(sum(delta), 0) v from (
+            select branch_id, fund::bigint as delta from tc_opening where branch_id in (${list})
+            union all
+            select e.branch_id, f.amount::bigint as delta from tc_fund f join tc_expenses e on e.id = f.exp_id where e.branch_id in (${list}) and f.date >= coalesce((select start_date from tc_opening o where o.branch_id = e.branch_id), '')
+            union all
+            select branch_id, (-amount)::bigint as delta from tc_expenses where branch_id in (${list}) and method = 'tkchitieu' ${SINCE('tc_expenses')}
+          ) t group by branch_id
+        ),
+        ppl as (select distinct u.id, u.name from tc_users u where u.id in (select user_id from tc_expenses where branch_id in (${list}) and (method = 'tkchitieu' or cat = ?)) order by u.name)
+        select
+          coalesce((select json_agg(row_to_json(br)) from br), '[]'::json) as br,
+          coalesce((select json_agg(row_to_json(bal)) from bal), '[]'::json) as bal,
+          coalesce((select sum(f.amount) from tc_fund f join tc_expenses e on e.id = f.exp_id where e.branch_id in (${list})), 0) as nap_tot,
+          coalesce((select sum(amount) from tc_expenses where method = 'tkchitieu' and branch_id in (${list})), 0) as spent_tot,
+          coalesce((select json_agg(row_to_json(ppl)) from ppl), '[]'::json) as people`, NAP),
+      q1(`with
+        sp as (select e.date, e.created_at, e.branch_id, e.cat, e.amount, e.note, e.user_id, u.name by_name, e.id from tc_expenses e left join tc_users u on u.id = e.user_id where e.method = 'tkchitieu' and e.branch_id in (${list}) and e.date between ? and ?${uf}),
+        np as (select f.id, f.date, f.created_at, f.amount, f.note, f.user_id, e.branch_id, u.name by_name from tc_fund f left join tc_users u on u.id = f.user_id join tc_expenses e on e.id = f.exp_id where e.branch_id in (${list}) and f.date between ? and ?${ff})
+        select
+          coalesce((select json_agg(row_to_json(sp)) from sp), '[]'::json) as spent_rows,
+          coalesce((select json_agg(row_to_json(np)) from np), '[]'::json) as nap_rows`, from, to, from, to),
     ]);
-    const brMap = new Map(br.map(b => [b.id, b.name]));
+    const brMap = new Map((meta?.br || []).map(b => [Number(b.id), b.name]));
+    const balMap = new Map((meta?.bal || []).map(r => [Number(r.branch_id), Number(r.v) || 0]));
     const by_branch = ids.length > 1 ? ids.map(id => ({ name: brMap.get(id) || '', balance: balMap.get(id) || 0 })) : [];
     const balance = ids.reduce((s, id) => s + (balMap.get(id) || 0), 0);
-    const spent = spentRows.map(e => ({ kind: 'chi', ...e, branch: brMap.get(e.branch_id) || '', amount: -e.amount }));
-    const naps = napRows.map(f => ({ kind: 'nap', ...f, branch: brMap.get(f.branch_id) || '' }));
+    const spent = (lists?.spent_rows || []).map(e => ({ kind: 'chi', ...e, amount: -(Number(e.amount) || 0), branch: brMap.get(Number(e.branch_id)) || '' }));
+    const naps = (lists?.nap_rows || []).map(f => ({ kind: 'nap', ...f, amount: Number(f.amount) || 0, branch: brMap.get(Number(f.branch_id)) || '' }));
     const rows = [...spent, ...naps].sort((a, b) => b.date.localeCompare(a.date) || b.created_at.localeCompare(a.created_at));
-    return { by_branch, balance, nap_total: napTot.v, spent_total: spentTot.v, can_nap: user.role !== 'leader', rows, sum_chi: -spent.reduce((s, x) => s + x.amount, 0), sum_nap: naps.reduce((s, x) => s + x.amount, 0), people };
+    return { by_branch, balance, nap_total: Number(meta?.nap_tot) || 0, spent_total: Number(meta?.spent_tot) || 0, can_nap: user.role !== 'leader', rows, sum_chi: -spent.reduce((s, x) => s + x.amount, 0), sum_nap: naps.reduce((s, x) => s + x.amount, 0), people: meta?.people || [] };
   });
   R('POST', '/api/fund/nap', async ({ user, body }) => { // nạp: trừ ngân hàng của quán (ghi chi phí chuyển khoản cho một chi nhánh) và cộng vào quỹ chi tiêu
     needMgr(user); const b = await pickBranch(user, body, true); if (!await q1('select 1 from tc_branches where id = ? and active = 1', b)) throw bad('Chi nhánh không hợp lệ');
@@ -273,6 +327,7 @@ export function createApp({ demo = false, syncSecret = '', khoUrl = 'https://ken
       await run('delete from tc_grants where user_id = ?', uid);
       if (ids.length) await run('insert into tc_grants (user_id, branch_id) select ?, u.b from unnest(?::int[]) as u(b)', uid, ids);
     });
+    markRevoked(SC_SCOPE, uid);
     return { ok: true };
   });
 
@@ -322,9 +377,7 @@ export function createApp({ demo = false, syncSecret = '', khoUrl = 'https://ken
     const ch = CB_CHANNELS.has(query.channel) ? query.channel : '';
     const kd = query.kind === 'chuyen' ? 'chuyen' : (CB_KINDS.has(query.kind) ? query.kind : '');
     const rc = CB_RECS.has(query.reconciled) ? query.reconciled : '';
-    const [ids, mine] = await Promise.all([scopeIds(user, req, query), myBranches(user)]);
-    const allIds = mine.map(b => b.id);
-    const khoC = await loadKhoCum([...new Set([...ids, ...allIds])], t);
+    const mine = await myBranches(user), ids = scopeFrom(mine, user, req, query), allIds = mine.map(b => b.id);
     const list = inList(ids), allList = inList(allIds);
     const conds = [`c.branch_id in (${list})`, isAll ? 'c.date <= ?' : 'c.date between ? and ?'];
     const args = isAll ? [to] : [from, to];
@@ -335,28 +388,72 @@ export function createApp({ demo = false, syncSecret = '', khoUrl = 'https://ken
     const dCond = isAll ? 'date <= ?' : 'date between ? and ?';
     const dArgs = isAll ? [to, to, to, to, to] : [from, to, from, to, from, to, from, to, from, to];
     const aggArgs = isAll ? [to] : [from, to];
-    const [mainAll, mainPerRows, cbAllRows, rows, periodAgg, logs] = await Promise.all([
-      mainBalancesByBranch(q, allIds, t, khoC.daily),
-      q(`select
-          coalesce((select sum(cash) from tc_revenue where branch_id in (${list}) and ${dCond} ${SINCE('tc_revenue')}), 0) rc,
-          coalesce((select sum(transfer) from tc_revenue where branch_id in (${list}) and ${dCond} ${SINCE('tc_revenue')}), 0) rb,
-          coalesce((select sum(amount) from tc_expenses where branch_id in (${list}) and method = 'tienmat' and ${dCond} ${SINCE('tc_expenses')}), 0) ec,
-          coalesce((select sum(amount) from tc_expenses where branch_id in (${list}) and method = 'chuyenkhoan' and ${dCond} ${SINCE('tc_expenses')}), 0) eb,
-          coalesce((select sum(amount) from tc_expenses where branch_id in (${list}) and method = 'tkchitieu' and ${dCond} ${SINCE('tc_expenses')}), 0) ef`,
-        ...dArgs),
-      q(`select branch_id, channel, coalesce(sum(case when kind = 'nap' then amount when kind = 'rut' then -amount else amount end), 0) v
-        from tc_cashbank where branch_id in (${allList}) and date <= ? ${SINCE('tc_cashbank')} group by branch_id, channel`, t),
-      q(`select c.*, b.name branch, u.name by_name, ru.name rec_by_name, uu.name upd_by_name
-        from tc_cashbank c left join tc_branches b on b.id = c.branch_id
-        left join tc_users u on u.id = c.user_id left join tc_users ru on ru.id = c.reconciled_by left join tc_users uu on uu.id = c.updated_by
-        where ${conds.join(' and ')} order by c.date desc, c.id desc limit 400`, ...args),
-      q(`select channel, kind, reconciled, coalesce(sum(amount), 0) amt, count(*)::int cnt
-        from tc_cashbank where branch_id in (${list}) and ${dCond} ${SINCE('tc_cashbank')} group by channel, kind, reconciled`, ...aggArgs),
-      q(`select l.*, b.name branch, u.name by_name
-        from tc_cashbank_log l left join tc_branches b on b.id = l.branch_id left join tc_users u on u.id = l.user_id
-        where l.branch_id in (${list}) order by l.id desc limit 40`),
+    // Gom 7 query song song thành 2 câu CTE + loadKhoCum song song -> giảm mở kết nối pg, kéo CPU Worker < 8 ms.
+    const [khoC, agg, lists] = await Promise.all([
+      loadKhoCum([...new Set([...ids, ...allIds])], t),
+      q1(`with
+        op as (select branch_id, start_date, cash, bank from tc_opening where branch_id in (${allList})),
+        main_rows as (
+          select branch_id, coalesce(sum(dc), 0) cash, coalesce(sum(db), 0) bank from (
+            select branch_id, cash::bigint as dc, bank::bigint as db from op
+            union all
+            select branch_id, cash::bigint as dc, transfer::bigint as db from tc_revenue where branch_id in (${allList}) and date <= ? ${SINCE('tc_revenue')}
+            union all
+            select branch_id,
+              case when method = 'tienmat' then (-amount)::bigint else 0 end as dc,
+              case when method = 'chuyenkhoan' then (-amount)::bigint else 0 end as db
+            from tc_expenses where branch_id in (${allList}) and method in ('tienmat', 'chuyenkhoan') and date <= ? ${SINCE('tc_expenses')}
+          ) t group by branch_id
+        ),
+        cb_all as (
+          select branch_id, channel, coalesce(sum(case when kind = 'nap' then amount when kind = 'rut' then -amount else amount end), 0) v
+          from tc_cashbank where branch_id in (${allList}) and date <= ? ${SINCE('tc_cashbank')} group by branch_id, channel
+        ),
+        per_agg as (
+          select channel, kind, reconciled, coalesce(sum(amount), 0) amt, count(*)::int cnt
+          from tc_cashbank where branch_id in (${list}) and ${dCond} ${SINCE('tc_cashbank')} group by channel, kind, reconciled
+        )
+        select
+          coalesce((select json_agg(row_to_json(op)) from op), '[]'::json) as opens,
+          coalesce((select json_agg(row_to_json(main_rows)) from main_rows), '[]'::json) as main_rows,
+          coalesce((select json_agg(row_to_json(cb_all)) from cb_all), '[]'::json) as cb_all,
+          coalesce((select json_agg(row_to_json(per_agg)) from per_agg), '[]'::json) as period_agg,
+          coalesce((select sum(cash) from tc_revenue where branch_id in (${list}) and ${dCond} ${SINCE('tc_revenue')}), 0) as rc,
+          coalesce((select sum(transfer) from tc_revenue where branch_id in (${list}) and ${dCond} ${SINCE('tc_revenue')}), 0) as rb,
+          coalesce((select sum(amount) from tc_expenses where branch_id in (${list}) and method = 'tienmat' and ${dCond} ${SINCE('tc_expenses')}), 0) as ec,
+          coalesce((select sum(amount) from tc_expenses where branch_id in (${list}) and method = 'chuyenkhoan' and ${dCond} ${SINCE('tc_expenses')}), 0) as eb,
+          coalesce((select sum(amount) from tc_expenses where branch_id in (${list}) and method = 'tkchitieu' and ${dCond} ${SINCE('tc_expenses')}), 0) as ef`,
+        t, t, t, ...aggArgs, ...dArgs),
+      q1(`with
+        rws as (
+          select c.*, b.name branch, u.name by_name, ru.name rec_by_name, uu.name upd_by_name
+          from tc_cashbank c left join tc_branches b on b.id = c.branch_id
+          left join tc_users u on u.id = c.user_id left join tc_users ru on ru.id = c.reconciled_by left join tc_users uu on uu.id = c.updated_by
+          where ${conds.join(' and ')} order by c.date desc, c.id desc limit 400
+        ),
+        lgs as (
+          select l.*, b.name branch, u.name by_name
+          from tc_cashbank_log l left join tc_branches b on b.id = l.branch_id left join tc_users u on u.id = l.user_id
+          where l.branch_id in (${list}) order by l.id desc limit 40
+        )
+        select
+          coalesce((select json_agg(row_to_json(rws)) from rws), '[]'::json) as rows,
+          coalesce((select json_agg(row_to_json(lgs)) from lgs), '[]'::json) as logs`,
+        ...args),
     ]);
-    const mp = mainPerRows[0] || {};
+    const stMap = new Map((agg?.opens || []).map(o => [Number(o.branch_id), o.start_date || '']));
+    const mainAll = new Map(allIds.map(id => [id, { cash: 0, bank: 0, start_date: stMap.get(id) || '' }]));
+    for (const r of (agg?.main_rows || [])) {
+      const cur = mainAll.get(Number(r.branch_id));
+      if (cur) { cur.cash = Math.round(Number(r.cash) || 0); cur.bank = Math.round(Number(r.bank) || 0); }
+    }
+    if (khoC.daily && mainAll.has(KHOTONG.id)) {
+      const cur = mainAll.get(KHOTONG.id), st = cur.start_date || '';
+      let auto = 0;
+      for (const [d, x] of khoC.daily) if (d <= t && d >= st) auto += Math.round(x || 0);
+      cur.bank += auto;
+    }
+    const mp = agg || {}, cbAllRows = agg?.cb_all || [], periodAgg = agg?.period_agg || [], rows = lists?.rows || [], logs = lists?.logs || [];
     let khoPerAuto = 0;
     if (khoC.daily && ids.includes(KHOTONG.id)) {
       const kst = mainAll.get(KHOTONG.id)?.start_date || '';
@@ -431,30 +528,72 @@ export function createApp({ demo = false, syncSecret = '', khoUrl = 'https://ken
         from = p.from; to = p.to;
       }
     }
-    const [ids, branches] = await Promise.all([scopeIds(user, req, query), activeBranches()]);
-    const br = branches.filter(b => ids.includes(b.id));
-    const khoC = await loadKhoCum(ids, t);
+    const mine = await myBranches(user), ids = scopeFrom(mine, user, req, query);
+    const br = mine.filter(b => ids.includes(b.id));
     const list = inList(ids);
-    let mainMap, cbPerRows;
+    let khoC, mainMap, cbPerRows;
     if (isAll) {
-      [mainMap, cbPerRows] = await Promise.all([
-        mainBalancesByBranch(q, ids, t, khoC.daily),
-        q(`select branch_id, channel, kind, reconciled, coalesce(sum(amount), 0) amt, count(*)::int cnt
-          from tc_cashbank where branch_id in (${list}) and date <= ? ${SINCE('tc_cashbank')} group by branch_id, channel, kind, reconciled`, to),
+      let agg;
+      [khoC, agg] = await Promise.all([
+        loadKhoCum(ids, t),
+        q1(`with
+          op as (select branch_id, start_date, cash, bank from tc_opening where branch_id in (${list})),
+          main_rows as (
+            select branch_id, coalesce(sum(dc), 0) cash, coalesce(sum(db), 0) bank from (
+              select branch_id, cash::bigint as dc, bank::bigint as db from op
+              union all
+              select branch_id, cash::bigint as dc, transfer::bigint as db from tc_revenue where branch_id in (${list}) and date <= ? ${SINCE('tc_revenue')}
+              union all
+              select branch_id,
+                case when method = 'tienmat' then (-amount)::bigint else 0 end as dc,
+                case when method = 'chuyenkhoan' then (-amount)::bigint else 0 end as db
+              from tc_expenses where branch_id in (${list}) and method in ('tienmat', 'chuyenkhoan') and date <= ? ${SINCE('tc_expenses')}
+            ) t group by branch_id
+          ),
+          cb as (
+            select branch_id, channel, kind, reconciled, coalesce(sum(amount), 0) amt, count(*)::int cnt
+            from tc_cashbank where branch_id in (${list}) and date <= ? ${SINCE('tc_cashbank')} group by branch_id, channel, kind, reconciled
+          )
+          select
+            coalesce((select json_agg(row_to_json(op)) from op), '[]'::json) as opens,
+            coalesce((select json_agg(row_to_json(main_rows)) from main_rows), '[]'::json) as main_rows,
+            coalesce((select json_agg(row_to_json(cb)) from cb), '[]'::json) as cb_rows`,
+          t, t, to),
       ]);
+      const stMap = new Map((agg?.opens || []).map(o => [Number(o.branch_id), o.start_date || '']));
+      mainMap = new Map(ids.map(id => [id, { cash: 0, bank: 0, start_date: stMap.get(id) || '' }]));
+      for (const r of (agg?.main_rows || [])) {
+        const cur = mainMap.get(Number(r.branch_id));
+        if (cur) { cur.cash = Math.round(Number(r.cash) || 0); cur.bank = Math.round(Number(r.bank) || 0); }
+      }
+      if (khoC.daily && mainMap.has(KHOTONG.id)) {
+        const cur = mainMap.get(KHOTONG.id), st = cur.start_date || '';
+        let auto = 0;
+        for (const [d, x] of khoC.daily) if (d <= t && d >= st) auto += Math.round(x || 0);
+        cur.bank += auto;
+      }
+      cbPerRows = agg?.cb_rows || [];
     } else {
-      const [revPerRows, expPerRows, openRows, cbRows] = await Promise.all([
-        q(`select branch_id, coalesce(sum(cash), 0) rc, coalesce(sum(transfer), 0) rb from tc_revenue where branch_id in (${list}) and date between ? and ? ${SINCE('tc_revenue')} group by branch_id`, from, to),
-        q(`select branch_id, method, coalesce(sum(amount), 0) v from tc_expenses where branch_id in (${list}) and method in ('tienmat', 'chuyenkhoan') and date between ? and ? ${SINCE('tc_expenses')} group by branch_id, method`, from, to),
-        q(`select branch_id, start_date from tc_opening where branch_id in (${list})`),
-        q(`select branch_id, channel, kind, reconciled, coalesce(sum(amount), 0) amt, count(*)::int cnt
-          from tc_cashbank where branch_id in (${list}) and date between ? and ? ${SINCE('tc_cashbank')} group by branch_id, channel, kind, reconciled`, from, to),
+      let agg;
+      [khoC, agg] = await Promise.all([
+        loadKhoCum(ids, t),
+        q1(`with
+          rv as (select branch_id, coalesce(sum(cash), 0) rc, coalesce(sum(transfer), 0) rb from tc_revenue where branch_id in (${list}) and date between ? and ? ${SINCE('tc_revenue')} group by branch_id),
+          ex as (select branch_id, method, coalesce(sum(amount), 0) v from tc_expenses where branch_id in (${list}) and method in ('tienmat', 'chuyenkhoan') and date between ? and ? ${SINCE('tc_expenses')} group by branch_id, method),
+          op as (select branch_id, start_date from tc_opening where branch_id in (${list})),
+          cb as (select branch_id, channel, kind, reconciled, coalesce(sum(amount), 0) amt, count(*)::int cnt from tc_cashbank where branch_id in (${list}) and date between ? and ? ${SINCE('tc_cashbank')} group by branch_id, channel, kind, reconciled)
+          select
+            coalesce((select json_agg(row_to_json(rv)) from rv), '[]'::json) as rev_rows,
+            coalesce((select json_agg(row_to_json(ex)) from ex), '[]'::json) as exp_rows,
+            coalesce((select json_agg(row_to_json(op)) from op), '[]'::json) as open_rows,
+            coalesce((select json_agg(row_to_json(cb)) from cb), '[]'::json) as cb_rows`,
+          from, to, from, to, from, to),
       ]);
-      cbPerRows = cbRows;
+      cbPerRows = agg?.cb_rows || [];
       mainMap = new Map(ids.map(id => [id, { cash: 0, bank: 0 }]));
-      const stMap = new Map(openRows.map(o => [o.branch_id, o.start_date || '']));
-      for (const r of revPerRows) { const m = mainMap.get(r.branch_id); if (m) { m.cash += Number(r.rc) || 0; m.bank += Number(r.rb) || 0; } }
-      for (const r of expPerRows) { const m = mainMap.get(r.branch_id); if (m) { if (r.method === 'tienmat') m.cash -= Number(r.v) || 0; else m.bank -= Number(r.v) || 0; } }
+      const stMap = new Map((agg?.open_rows || []).map(o => [Number(o.branch_id), o.start_date || '']));
+      for (const r of (agg?.rev_rows || [])) { const m = mainMap.get(Number(r.branch_id)); if (m) { m.cash += Number(r.rc) || 0; m.bank += Number(r.rb) || 0; } }
+      for (const r of (agg?.exp_rows || [])) { const m = mainMap.get(Number(r.branch_id)); if (m) { if (r.method === 'tienmat') m.cash -= Number(r.v) || 0; else m.bank -= Number(r.v) || 0; } }
       if (khoC.daily && mainMap.has(KHOTONG.id)) {
         const kst = stMap.get(KHOTONG.id) || '';
         let auto = 0;
@@ -631,6 +770,7 @@ export function createApp({ demo = false, syncSecret = '', khoUrl = 'https://ken
           await run('update tc_users set name = ?, branch_id = ?, role = ?, active = ? where id = ?', name, bid, role, active, old.id);
           if (pwHash) await run('update tc_users set pass = ? where id = ?', pwHash, old.id);
           if (!active || pwHash) await run('delete from tc_sessions where user_id = ?', old.id);
+          markRevoked(SC_SCOPE, old.id);
         } else { if (!pwHash) throw bad('Mật khẩu tối thiểu 6 ký tự'); await run('insert into tc_users (username, name, role, pass, branch_id, active) values (?,?,?,?,?,?)', username, name, role, pwHash, bid, active); }
       }
     });
@@ -666,6 +806,8 @@ export function createApp({ demo = false, syncSecret = '', khoUrl = 'https://ken
               : [await q1(uSql, ...uArgs), null, null];
             if (!u) throw Object.assign(new Error('Trang này chưa có tài khoản quản lý chuỗi'), { status: 403 });
             const cookie = `sid_tc=${token}; HttpOnly; SameSite=Lax; Path=/; Max-Age=2592000${secure}`;
+            const scVal = scSecret ? await signSession(scSecret, SC_SCOPE, token, slimUser(u), 180) : '';
+            const ssoCookies = [cookie, ...(scVal ? [cookieStr('sc_tc', scVal, { maxAge: 180, secure: url.protocol === 'https:' })] : [])];
             if (wantsHtml && assetRes?.ok && (assetRes.headers.get('content-type') || '').includes('text/html')) {
               const html = await assetRes.text();
               if (html.includes('</head>')) {
@@ -676,10 +818,14 @@ export function createApp({ demo = false, syncSecret = '', khoUrl = 'https://ken
                 const mePayload = { user: pub(u), chain: isChain(u), acc: isAcc(u), kho_id: KHOTONG.id, leader: u.role === 'leader', demo, cats: CATS, chitieu: CHITIEU_CATS, nap: NAP, mua: MUA_CATS, op: OP_CATS, methods: METHODS, branches };
                 const safeJson = v => JSON.stringify(v).replace(/[<>&\u2028\u2029]/g, c => '\\u' + c.charCodeAt(0).toString(16).padStart(4, '0'));
                 const boot = `<script>history.replaceState(null,"","/");try{sessionStorage.setItem("me:v1",JSON.stringify(Object.assign(${safeJson(mePayload)},{_ssoAt:Date.now()})));}catch{}</script>`;
-                return new Response(html.replace('</head>', boot + '</head>'), { status: 200, headers: { 'Content-Type': 'text/html; charset=utf-8', 'Set-Cookie': cookie, 'Cache-Control': 'no-store', 'Referrer-Policy': 'no-referrer' } });
+                const h = new Headers({ 'Content-Type': 'text/html; charset=utf-8', 'Cache-Control': 'no-store', 'Referrer-Policy': 'no-referrer' });
+                for (const c of ssoCookies) h.append('Set-Cookie', c);
+                return new Response(html.replace('</head>', boot + '</head>'), { status: 200, headers: h });
               }
             }
-            return new Response(null, { status: 302, headers: { Location: '/', 'Set-Cookie': cookie, 'Cache-Control': 'no-store' } });
+            const rh = new Headers({ Location: '/', 'Cache-Control': 'no-store' });
+            for (const c of ssoCookies) rh.append('Set-Cookie', c);
+            return new Response(null, { status: 302, headers: rh });
           } catch (e) { return new Response(ssoFail(e.status ? e.message : 'Lỗi máy chủ'), { status: e.status || 500, headers: { 'Content-Type': 'text/html; charset=utf-8', 'Cache-Control': 'no-store' } }); }
         }
         if (P === '/internal/sync' && M === 'POST') { secretOk(request); return json(200, await sync(await readBody(request))); }
@@ -698,9 +844,14 @@ export function createApp({ demo = false, syncSecret = '', khoUrl = 'https://ken
         if (!route) throw bad('Không tìm thấy', 404);
         let body = {};
         if (M === 'POST') { body = await readBody(request); const origin = request.headers.get('origin'); if (origin && new URL(origin).host !== url.host) throw bad('Nguồn gửi không hợp lệ', 403); }
-        const req = { headers: Object.fromEntries(request.headers) }, user = route.r.open ? null : await userFrom(req);
-        if (!route.r.open && !user) throw bad('Vui lòng đăng nhập', 401);
         const hdr = new Headers(), res = { setHeader: (k, v) => hdr.append(k, v) };
+        const forceDb = P === '/api/auth/me' || P === '/api/auth/password';
+        const req = { headers: Object.fromEntries(request.headers) }, user = route.r.open ? null : await userFrom(req, { forceDb, hdr });
+        if (!route.r.open && !user) {
+          const eh = new Headers({ 'Cache-Control': 'no-store' });
+          for (const c of hdr.getSetCookie()) eh.append('Set-Cookie', c + secure);
+          return Response.json({ error: 'Vui lòng đăng nhập' }, { status: 401, headers: eh });
+        }
         const out = await route.r.fn({ req, user, body, query: Object.fromEntries(url.searchParams), params: route.m.groups || {} }, res);
         const h = new Headers({ 'Cache-Control': 'no-store', 'Content-Type': 'application/json; charset=utf-8' }); for (const c of hdr.getSetCookie()) h.append('Set-Cookie', c + secure);
         return new Response(JSON.stringify(out ?? { ok: true }), { status: 200, headers: h });

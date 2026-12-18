@@ -6,7 +6,7 @@ let app; // dựng 1 lần mỗi isolate
 export async function onRequest({ request, env, waitUntil }) {
   const url = env.HYPERDRIVE?.connectionString || env.DATABASE_URL;
   if (!url) return Response.json({ error: 'Chưa cấu hình kết nối database (Hyperdrive hoặc DATABASE_URL)' }, { status: 500 });
-  app ||= createApp({ syncSecret: env.SYNC_SECRET || '', khoUrl: env.KIEMKHO_URL || 'https://kengbbq-kiemkho.pages.dev', khoTongUrl: env.TONGKHO_URL || 'https://kengbbq-tongkho.pages.dev', directPg: env.DIRECT_PG !== '0' });
+  app ||= createApp({ syncSecret: env.SYNC_SECRET || '', sessionSecret: env.SESSION_SECRET || env.SYNC_SECRET || '', khoUrl: env.KIEMKHO_URL || 'https://kengbbq-kiemkho.pages.dev', khoTongUrl: env.TONGKHO_URL || 'https://kengbbq-tongkho.pages.dev', directPg: env.DIRECT_PG !== '0' });
   const t0 = performance.now();
   const { db: raw, stats, close } = connectPostgres(url, { ssl: !env.HYPERDRIVE, max: 4 });
   const db = request.method === 'GET' ? readCache(raw) : raw;

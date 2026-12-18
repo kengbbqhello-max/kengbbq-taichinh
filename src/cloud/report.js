@@ -182,19 +182,49 @@ export async function fetchKhoDirect({ q, days, branch = 0, today, wantTong = tr
   return v;
 }
 
-export async function buildReport({ q, branches, ids, from, to, today, kho, khoCum }) {
-  const list = (ids.length ? ids : [0]).join(','), br = branches.filter(b => ids.includes(b.id));
-  const [revRows, exp, openRows, napRow, cumRow, fundBal, adjRows, napPerRow] = await Promise.all([
-    q(`select branch_id b, date, sum(cash) c, sum(transfer) t from tc_revenue where branch_id in (${list}) and date between ? and ? ${SINCE('tc_revenue')} group by branch_id, date order by date`, from, to),
-    q(`select branch_id b, cat, method, sum(amount) a from tc_expenses where branch_id in (${list}) and date between ? and ? ${SINCE('tc_expenses')} group by branch_id, cat, method`, from, to),
-    q(`select * from tc_opening where branch_id in (${list})`),
-    q(`select coalesce(sum(f.amount), 0) v from tc_fund f join tc_expenses e on e.id = f.exp_id where e.branch_id in (${list})`),
-    q(`select coalesce((select sum(cash) from tc_revenue where branch_id in (${list}) and date <= ? ${SINCE('tc_revenue')}), 0) rc, coalesce((select sum(transfer) from tc_revenue where branch_id in (${list}) and date <= ? ${SINCE('tc_revenue')}), 0) rt,
-      coalesce((select sum(amount) from tc_expenses where branch_id in (${list}) and method = 'tienmat' and date <= ? ${SINCE('tc_expenses')}), 0) ec, coalesce((select sum(amount) from tc_expenses where branch_id in (${list}) and method = 'chuyenkhoan' and date <= ? ${SINCE('tc_expenses')}), 0) eb`, today, today, today, today),
-    fundBalance(q, ids),
-    q(`select l.*, u.name by_name from tc_opening_log l left join tc_users u on u.id = l.user_id where l.branch_id in (${list}) order by l.id desc limit 30`),
-    q(`select coalesce(sum(f.amount), 0) v from tc_fund f join tc_expenses e on e.id = f.exp_id where e.branch_id in (${list}) and f.date between ? and ?`, from, to),
+export async function loadReportData({ q, ids, from, to, today }) {
+  const list = (ids.length ? ids : [0]).join(',');
+  const [aggRows, metaRows] = await Promise.all([
+    q(`with
+      rv as (select branch_id b, date, sum(cash) c, sum(transfer) t from tc_revenue where branch_id in (${list}) and date between ? and ? ${SINCE('tc_revenue')} group by branch_id, date order by date),
+      ex as (select branch_id b, cat, method, sum(amount) a from tc_expenses where branch_id in (${list}) and date between ? and ? ${SINCE('tc_expenses')} group by branch_id, cat, method),
+      op as (select branch_id, start_date, cash, bank, fund from tc_opening where branch_id in (${list}))
+      select
+        coalesce((select json_agg(row_to_json(rv)) from rv), '[]'::json) as rev_rows,
+        coalesce((select json_agg(row_to_json(ex)) from ex), '[]'::json) as exp_rows,
+        coalesce((select json_agg(row_to_json(op)) from op), '[]'::json) as open_rows`,
+      from, to, from, to),
+    q(`with
+      adj as (select l.*, u.name by_name from tc_opening_log l left join tc_users u on u.id = l.user_id where l.branch_id in (${list}) order by l.id desc limit 30)
+      select
+        coalesce((select sum(f.amount) from tc_fund f join tc_expenses e on e.id = f.exp_id where e.branch_id in (${list})), 0) as nap,
+        coalesce((select sum(f.amount) from tc_fund f join tc_expenses e on e.id = f.exp_id where e.branch_id in (${list}) and f.date between ? and ?), 0) as nap_per,
+        coalesce((select sum(cash) from tc_revenue where branch_id in (${list}) and date <= ? ${SINCE('tc_revenue')}), 0) as rc,
+        coalesce((select sum(transfer) from tc_revenue where branch_id in (${list}) and date <= ? ${SINCE('tc_revenue')}), 0) as rt,
+        coalesce((select sum(amount) from tc_expenses where branch_id in (${list}) and method = 'tienmat' and date <= ? ${SINCE('tc_expenses')}), 0) as ec,
+        coalesce((select sum(amount) from tc_expenses where branch_id in (${list}) and method = 'chuyenkhoan' and date <= ? ${SINCE('tc_expenses')}), 0) as eb,
+        (coalesce((select sum(fund) from tc_opening where branch_id in (${list})), 0)
+         + coalesce((select sum(f.amount) from tc_fund f join tc_expenses e on e.id = f.exp_id where e.branch_id in (${list}) and f.date >= coalesce((select start_date from tc_opening o where o.branch_id = e.branch_id), '')), 0)
+         - coalesce((select sum(amount) from tc_expenses where branch_id in (${list}) and method = 'tkchitieu' ${SINCE('tc_expenses')}), 0)) as fund_bal,
+        coalesce((select json_agg(row_to_json(adj)) from adj), '[]'::json) as adj_rows`,
+      from, to, today, today, today, today),
   ]);
+  const a = aggRows[0] || {}, m = metaRows[0] || {};
+  return {
+    revRows: (a.rev_rows || []).map(r => ({ b: Number(r.b), date: r.date, c: Number(r.c) || 0, t: Number(r.t) || 0 })),
+    exp: (a.exp_rows || []).map(r => ({ b: Number(r.b), cat: r.cat, method: r.method, a: Number(r.a) || 0 })),
+    openRows: (a.open_rows || []).map(o => ({ branch_id: Number(o.branch_id), start_date: o.start_date || '', cash: Number(o.cash) || 0, bank: Number(o.bank) || 0, fund: Number(o.fund) || 0 })),
+    nap: Number(m.nap) || 0,
+    napPer: Number(m.nap_per) || 0,
+    cum: { rc: Number(m.rc) || 0, rt: Number(m.rt) || 0, ec: Number(m.ec) || 0, eb: Number(m.eb) || 0 },
+    fundBal: Number(m.fund_bal) || 0,
+    adjRows: m.adj_rows || [],
+  };
+}
+
+export async function buildReport({ q, branches, ids, from, to, today, kho, khoCum, preloaded = null }) {
+  const br = branches.filter(b => ids.includes(b.id));
+  const { revRows, exp, openRows, nap, napPer, cum, fundBal, adjRows } = preloaded || await loadReportData({ q, ids, from, to, today });
   const rev = new Map(), dayMap = new Map();
   for (const r of revRows) {
     const brv = rev.get(r.b) || { c: 0, t: 0 }; brv.c += r.c; brv.t += r.t; rev.set(r.b, brv);
@@ -215,11 +245,11 @@ export async function buildReport({ q, branches, ids, from, to, today, kho, khoC
   const days = [...dayMap.values()];
   const kd = ids.includes(KHOTONG.id) ? kho.rows.get(KHOTONG.name) : null;
   if (kd) { const st = opens.get(KHOTONG.id)?.start_date || ''; for (const [d, x] of kd.daily) if (x && d >= from && d <= to && d >= st) { const row = days.find(r => r.date === d); if (row) row.transfer += x; else days.push({ date: d, cash: 0, transfer: x }); } days.sort((a, b) => a.date.localeCompare(b.date)); }
-  const all = branches.length === br.length, nap = napRow[0].v, cum = cumRow[0], nameOf = new Map(branches.map(b => [b.id, b.name]));
+  const all = branches.length === br.length, nameOf = new Map(branches.map(b => [b.id, b.name]));
   // Các lần nhập/sửa số dư đầu kỳ hiện ngay trong báo cáo (chi nhánh đang xem).
   const adjustments = adjRows.map(l => ({ ...l, branch: nameOf.get(l.branch_id) || '' }));
   return { from, to, debts: kd ? { receivable: kd.receivable, payable: kd.payable } : null, adjustments, kho_ok: kho.ok && !(kho.warn && ids.includes(KHOTONG.id)), kho_error: kho.ok ? (ids.includes(KHOTONG.id) ? kho.warn || '' : '') : kho.error, cols, total, days, chain: all,
-    fund: { balance: fundBal, nap_period: napPerRow[0].v, nap_total: nap },
+    fund: { balance: fundBal, nap_period: napPer, nap_total: nap },
     // shortcut: doanh thu bán hàng của Kho cộng vào ngân hàng từ ngày bắt đầu ghi sổ, nhưng Kho Tổng chỉ trả tối đa 90 ngày gần nhất; sổ dài hơn thì cần số liệu thêm
     assets: { cash: total.open_cash + cum.rc - cum.ec, bank: total.open_bank + cum.rt - cum.eb + (kd && khoCum ? [...khoCum].filter(([d, x]) => d <= today && d >= (opens.get(KHOTONG.id)?.start_date || '')).reduce((t, [, x]) => t + x, 0) : 0), fund: fundBal, stock: okAll ? sum('stock') : null } };
 }

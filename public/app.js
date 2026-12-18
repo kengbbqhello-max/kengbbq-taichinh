@@ -1,5 +1,5 @@
 // TÀI CHÍNH (Kẻng BBQ): thu chi tiền mặt/chuyển khoản, tài khoản chi tiêu, báo cáo lãi gộp, lãi ròng, tồn kho. Dùng chung bộ style của Kẻng.
-import { $, $$, api, post, esc, vnd, today, addDays, dmy, dmyFull, dow, toast, safe, modal, confirmBox, ic, gi, initials, download, XLSX_T } from '/core.js';
+import { $, $$, api, post, esc, vnd, today, addDays, dmy, dmyFull, dow, toast, safe, modal, confirmBox, ic, gi, initials, download, XLSX_T, swrGet, clearSwrCache, clearAllClientCache, setSwrUser, onMutate, bindNavPrefetch } from '/core.js';
 
 const xlsx = async (file, sheets) => { const { buildXlsx } = await import('/xlsx-lite.js'); download(new Blob([buildXlsx(sheets)], { type: XLSX_T }), file); };
 
@@ -51,22 +51,22 @@ function revChart(r) {
 let painting = 0;
 const reportMem = new Map(), reportInflight = new Map(), cbReportMem = new Map(); // nhớ 30s trong RAM khi chuyển qua lại Tổng quan <-> Báo cáo
 const clearReportMem = () => { reportMem.clear(); reportInflight.clear(); cbReportMem.clear(); };
+onMutate(clearReportMem);
 async function withReport(el, paint, signal) {
-  const url = '/api/report?period=' + per, br = localStorage.getItem('nv-branch') || '', memKey = `${me.user.id}:${br}:${per}`, key = 'swr:' + me.user.id + ':' + br + ':' + url, n = ++painting;
+  const url = '/api/report?period=' + per, br = localStorage.getItem('nv-branch') || '', memKey = `${me.user.id}:${br}:${per}`, n = ++painting;
   const hit = reportMem.get(memKey);
   if (hit && Date.now() - hit.at < 30_000) { paint(hit.data); return; }
-  try { const old = localStorage.getItem(key); if (old) { paint(JSON.parse(old)); el.insertAdjacentHTML('afterbegin', '<div class="notice">Đang cập nhật số liệu…</div>'); } } catch {}
-  let reqP = reportInflight.get(memKey);
-  if (!reqP) {
-    reqP = api(url, { signal }).then(r => {
-      reportMem.set(memKey, { at: Date.now(), data: r });
-      try { localStorage.setItem(key, JSON.stringify(r)); } catch {}
-      return r;
-    }).finally(() => reportInflight.delete(memKey));
-    reportInflight.set(memKey, reqP);
-  }
-  const r = await reqP; if (n !== painting) return;
-  paint(r);
+  const r = await swrGet(url, {
+    freshMs: 10_000, signal,
+    onData: (data, stale) => {
+      if (n !== painting) return;
+      if (!stale) reportMem.set(memKey, { at: Date.now(), data });
+      paint(data);
+      if (stale) el.insertAdjacentHTML('afterbegin', '<div class="notice">Đang cập nhật số liệu…</div>');
+    },
+  });
+  if (n !== painting) return;
+  reportMem.set(memKey, { at: Date.now(), data: r });
 }
 const tongQuan = (el, signal) => withReport(el, r => paintTongQuan(el, r), signal);
 function paintTongQuan(el, r) {
@@ -521,11 +521,10 @@ const ITEMS = [{ id: 'tong-quan', label: 'Tổng quan', icon: 'chart', fn: tongQ
   { id: 'chi-tieu', label: 'Chi tiêu', icon: 'cart', fn: chiTieu }, { id: 'tien-mat-ck', label: 'Tiền mặt & CK', icon: 'wallet', fn: tienMatCk, cbOnly: true }, { id: 'bao-cao', label: 'Báo cáo', icon: 'table', fn: baoCao, mgr: true }, { id: 'so-du', label: 'Số dư đầu kỳ', icon: 'wallet', fn: soDuDauKy, mgr: true }, { id: 'phan-quyen', label: 'Phân quyền', icon: 'key', fn: phanQuyen, chainOnly: true }];
 
 const clearCache = () => {
-  clearReportMem();
-  try { sessionStorage.removeItem('me:v1'); } catch {}
-  try { Object.keys(localStorage).filter(k => k.startsWith('swr:')).forEach(k => localStorage.removeItem(k)); } catch {}
+  clearAllClientCache();
 };
 const authSig = d => d ? JSON.stringify({ u: d.user, c: d.chain, a: d.acc, l: d.leader, d: d.demo, b: d.branches }) : '';
+let navPrefetchBound = false;
 
 async function boot() {
   let cached = null;
@@ -533,6 +532,20 @@ async function boot() {
   let booted = false, routeFn = null, routeAc = null;
   const mount = data => {
     Object.assign(me, { kho_id: data.kho_id, user: data.user, chain: data.chain, acc: data.acc, leader: data.leader, demo: data.demo, cats: data.cats, chitieu: data.chitieu, nap: data.nap, mua: data.mua, op: data.op, methods: data.methods, branches: data.branches });
+    setSwrUser(me.user?.id);
+    if (!navPrefetchBound) {
+      navPrefetchBound = true;
+      bindNavPrefetch(a => {
+        const id = a.dataset.id, t = today(), f30 = addDays(t, -29);
+        if (id === 'tong-quan' || id === 'bao-cao') return { apis: ['/api/report?period=' + per] };
+        if (id === 'doanh-thu') return { apis: [`/api/revenue?from=${f30}&to=${t}`] };
+        if (id === 'chi-phi') return { apis: [`/api/expenses?type=chiphi&from=${f30}&to=${t}`] };
+        if (id === 'chi-tieu') return { apis: [`/api/fund?from=${f30}&to=${t}`] };
+        if (id === 'tien-mat-ck') return { apis: ['/api/cashbank?mode=all'] };
+        if (id === 'so-du') return { apis: ['/api/opening'] };
+        if (id === 'phan-quyen') return { apis: ['/api/grants'] };
+      });
+    }
     const items = ITEMS.filter(i => (!i.mgr || !me.leader) && (!i.chainOnly || me.chain) && (!i.cbOnly || canCb())), ids = new Set(items.map(i => i.id)), home = items[0].id, tabs = items.slice(0, 4), noMore = items.length <= 4, roleLabel = me.chain ? 'TỔNG' : me.leader ? 'Leader' : me.acc ? 'Kế toán' : 'Quản lý';
     const link = i => `<a href="#/${i.id}" data-id="${i.id}"><span class="ic">${gi(i.icon)}</span><span class="lbl">${esc(i.short || i.label)}</span></a>`;
     const brand = `<a class="brand" href="#/"><img src="/logo.png" alt="Logo Kẻng BBQ"><span><b>Tài Chính CN</b><small>Kẻng BBQ · ${roleLabel}</small></span></a>`;
@@ -546,7 +559,7 @@ async function boot() {
     if (multi()) { const cur = localStorage.getItem('nv-branch') || 'all';
       bar.innerHTML = `<label class="bb-label" for="branchSel">${gi('store')} Chi nhánh</label><select id="branchSel" aria-label="Chọn chi nhánh"><option value="all">Cả chuỗi</option>${me.branches.map(b => `<option value="${b.id}" ${String(b.id) === cur ? 'selected' : ''}>${esc(b.name)}</option>`).join('')}</select>`;
       if (!me.branches.some(b => String(b.id) === cur)) localStorage.setItem('nv-branch', 'all');
-      $('#branchSel').onchange = e => { clearReportMem(); localStorage.setItem('nv-branch', e.target.value); routeFn(); };
+      $('#branchSel').onchange = e => { clearSwrCache(); localStorage.setItem('nv-branch', e.target.value); routeFn(); };
     } else bar.innerHTML = `<span class="bb-label">${gi('store')} <b>${esc(me.branches[0]?.name || 'Chưa có chi nhánh')}</b></span>`;
     document.body.onclick = safe(async e => {
       const t = e.target.closest('[data-pw],[data-logout],[data-more],[data-close]'); if (!t) return;
