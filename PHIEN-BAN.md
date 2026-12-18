@@ -29,3 +29,5 @@
 
 
 | v6.3 | 2026-12-12 | Sửa lỗi quỹ chi tiêu chung: TK chi tiêu tách riêng từng chi nhánh (nạp, chi, số dư, lịch sử, người chi, cảnh báo, báo cáo tài sản). Số dư đầu kỳ của quỹ nhập theo chi nhánh (bỏ quỹ chung; giá trị quỹ chung cũ nếu có không tự chia). Chi nhánh đã chi nhiều hơn phần mình nạp sẽ hiện số dư âm. Bản cloud đã sinh lại, cần chạy supabase/04-quy-chi-tieu-theo-chi-nhanh.sql trước khi deploy. 8/8 test máy, 8/8 test cloud. Chưa deploy. Bản sao trước: keng-taichinh-v62-backup. |
+
+| v6.3 (cập nhật) | 2026-12-17 | `/internal/summary` có thêm `insights` (doanh thu, giá vốn, hủy, lương, chi phí theo chi nhánh, kỳ này và kỳ liền trước) cho mục Nhận định của Dashboard Tổng, ở cả `report.js` và `src/cloud/report.js`. Chỉ đọc. Chưa deploy. |
