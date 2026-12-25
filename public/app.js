@@ -548,7 +548,7 @@ async function boot() {
     }
     const items = ITEMS.filter(i => (!i.mgr || !me.leader) && (!i.chainOnly || me.chain) && (!i.cbOnly || canCb())), ids = new Set(items.map(i => i.id)), home = items[0].id, tabs = items.slice(0, 4), noMore = items.length <= 4, roleLabel = me.chain ? 'TỔNG' : me.leader ? 'Leader' : me.acc ? 'Kế toán' : 'Quản lý';
     const link = i => `<a href="#/${i.id}" data-id="${i.id}"><span class="ic">${gi(i.icon)}</span><span class="lbl">${esc(i.short || i.label)}</span></a>`;
-    const brand = `<a class="brand" href="#/"><img src="/logo.png" alt="Logo Kẻng BBQ"><span><b>Tài Chính CN</b><small>Kẻng BBQ · ${roleLabel}</small></span></a>`;
+    const brand = `<a class="brand" href="#/"><img src="/logo.png" width="46" height="46" alt="Logo Kẻng BBQ"><span><b>Tài Chính CN</b><small>Kẻng BBQ · ${roleLabel}</small></span></a>`;
     const meHtml = `<span class="av" aria-hidden="true">${esc(initials(me.user.name.replace(/\(.*\)/, '').trim()))}</span><div><b>${esc(me.user.name)}</b><small style="display:block;opacity:.8">${roleLabel}</small></div>`;
     document.body.className = 'has-side';
     document.body.innerHTML = `<aside class="side">${brand}${items.length > 1 ? `<nav aria-label="Menu chính">${items.map(link).join('')}</nav>` : ''}<div class="me">${meHtml}<div class="btns"><button class="sm" data-pw>Đổi mật khẩu</button><button class="sm" data-logout>Đăng xuất</button></div></div></aside>
@@ -593,7 +593,12 @@ async function boot() {
   if (cached?.user) mount(cached);
   if (skipMe) return;
   try {
-    const fresh = await api('/api/auth/me');
+    const res = await api('/api/auth/session');
+    if (!res?.authenticated) {
+      clearCache();
+      return renderAuth(res?.hint);
+    }
+    const { authenticated, ...fresh } = res;
     const changed = !cached || authSig(cached) !== authSig(fresh);
     try { sessionStorage.setItem('me:v1', JSON.stringify(fresh)); } catch {}
     if (!booted || changed) mount(fresh);
@@ -613,7 +618,7 @@ function changePassword() {
 function renderAuth(hint) {
   clearCache();
   document.body.className = 'auth';
-  document.body.innerHTML = `<section class="auth-hero"><img src="/logo.png" alt="Logo Kẻng BBQ"><div class="name">Tài Chính CN</div><div class="sub">Kẻng BBQ · thu chi và báo cáo tài chính từng chi nhánh</div>
+  document.body.innerHTML = `<section class="auth-hero"><img src="/logo.png" width="46" height="46" alt="Logo Kẻng BBQ"><div class="name">Tài Chính CN</div><div class="sub">Kẻng BBQ · thu chi và báo cáo tài chính từng chi nhánh</div>
     <ul><li>${gi('cash')} Theo dõi tiền mặt và chuyển khoản</li><li>${gi('wallet')} Tài khoản chi tiêu riêng từng chi nhánh</li><li>${gi('table')} Lãi gộp, lãi ròng, trị giá tồn kho tự động</li></ul></section>
     <section class="auth-pane"><div style="width:min(400px,100%)"><form class="card" id="f" style="padding:30px"><h1>Đăng nhập</h1><p class="muted" style="margin-top:0">Dành cho quản lý và leader chi nhánh, quản lý chuỗi.</p>
     <p><label for="u">Tên đăng nhập</label><input id="u" autocomplete="username" required autofocus></p><p><label for="p">Mật khẩu</label><input id="p" type="password" autocomplete="current-password" required></p>
