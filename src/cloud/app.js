@@ -10,7 +10,7 @@ import { AsyncLocalStorage } from 'node:async_hooks';
 import { buildReport, loadReportData, financeSummary, fetchKho, fetchKhoDirect, fetchTongCached, fundBalance, fundBalancesByBranch, mainBalancesByBranch, readTongDirect, SINCE, periodRange, addDays, CATS, KHOTONG, MUA_CATS, CHITIEU_CATS, OP_CATS, METHODS, NAP, KHO } from './report.js';
 import { verifySsoWeb, ssoFail } from './sso.js';
 import { edgeCacheJson } from './pg.js';
-import { signSession, verifySession, markRevoked, cookieStr } from './session-cookie.js';
+import { signSession, verifySession, persistRevoke, syncRevocations, cookieStr } from './session-cookie.js';
 
 
 class HttpError extends Error { constructor(status, message) { super(message); this.status = status; } }
@@ -53,6 +53,8 @@ export function createApp({ demo = false, syncSecret = '', sessionSecret = '', k
     const ck = parseCookie(req.headers.cookie), t = ck.sid_tc, sc = ck.sc_tc;
     if (!t) return null;
     if (!forceDb && scSecret && sc) {
+      const st = als.getStore();
+      await syncRevocations(cur(), SC_SCOPE, { request: st?.request, waitUntil: st?.waitUntil });
       const cached = await verifySession(scSecret, SC_SCOPE, t, sc);
       if (cached) return cached;
     }
@@ -125,11 +127,28 @@ export function createApp({ demo = false, syncSecret = '', sessionSecret = '', k
     }
     return { ok: true };
   }, true);
-  R('POST', '/api/auth/logout', async ({ req }, res) => { const t = parseCookie(req.headers.cookie).sid_tc; if (t) await run('delete from tc_sessions where token = ?', t); res.setHeader('Set-Cookie', 'sid_tc=; HttpOnly; Path=/; Max-Age=0'); res.setHeader('Set-Cookie', cookieStr('sc_tc', '', { maxAge: 0 })); return { ok: true }; }, true);
+  R('POST', '/api/auth/logout', async ({ req }, res) => {
+    const t = parseCookie(req.headers.cookie).sid_tc;
+    if (t) {
+      const row = await q1('delete from tc_sessions where token = ? returning user_id', t);
+      if (row?.user_id) await persistRevoke(cur(), SC_SCOPE, row.user_id);
+    }
+    res.setHeader('Set-Cookie', 'sid_tc=; HttpOnly; Path=/; Max-Age=0');
+    res.setHeader('Set-Cookie', cookieStr('sc_tc', '', { maxAge: 0 }));
+    return { ok: true };
+  }, true);
   R('GET', '/api/auth/me', async ({ user }) => tcMe(user));
-  R('POST', '/api/auth/password', async ({ user, body }) => {
+  R('POST', '/api/auth/password', async ({ req, user, body }, res) => {
     if (!await checkPw(String(body.old_password ?? ''), user.pass)) throw bad('Mật khẩu hiện tại không đúng', 403); const n = String(body.new_password ?? ''); if (n.length < 6) throw bad('Mật khẩu mới tối thiểu 6 ký tự');
-    await run('update tc_users set pass = ? where id = ?', await hashPw(n), user.id); return { ok: true };
+    const curTok = parseCookie(req.headers.cookie).sid_tc;
+    await run('update tc_users set pass = ? where id = ?', await hashPw(n), user.id);
+    if (curTok) await run('delete from tc_sessions where user_id = ? and token <> ?', user.id, curTok);
+    await persistRevoke(cur(), SC_SCOPE, user.id);
+    if (scSecret && curTok) {
+      const sv = await signSession(scSecret, SC_SCOPE, curTok, slimUser(user), 180);
+      if (sv) res.setHeader('Set-Cookie', cookieStr('sc_tc', sv, { maxAge: 180 }));
+    }
+    return { ok: true };
   });
 
   // báo cáo (tổng quan, kết quả kinh doanh, dòng tiền, tài sản): quản lý và tổng
@@ -330,7 +349,7 @@ export function createApp({ demo = false, syncSecret = '', sessionSecret = '', k
       await run('delete from tc_grants where user_id = ?', uid);
       if (ids.length) await run('insert into tc_grants (user_id, branch_id) select ?, u.b from unnest(?::int[]) as u(b)', uid, ids);
     });
-    markRevoked(SC_SCOPE, uid);
+    await persistRevoke(cur(), SC_SCOPE, uid);
     return { ok: true };
   });
 
@@ -654,7 +673,8 @@ export function createApp({ demo = false, syncSecret = '', sessionSecret = '', k
     const fullNote = (note ? `${tag} ${note}` : tag).slice(0, 300);
     return await tx(async () => {
       const id1 = Number((await run("insert into tc_cashbank (branch_id, date, channel, kind, amount, note, reconciled, user_id, created_at) values (?,?,?,?,?,?,'chua',?,?)", b, d, fromCh, 'rut', amount, fullNote, user.id, at)).lastInsertRowid);
-      const id2 = Number((await run("insert into tc_cashbank (branch_id, date, channel, kind, amount, note, reconciled, user_id, created_at) values (?,?,?,?,?,?,'chua',?,?)", b, d, toCh, 'nap', amount, fullNote, user.id, at)).lastInsertRowid);
+      const id2 = Number((await run("insert into tc_cashbank (branch_id, date, channel, kind, amount, note, reconciled, user_id, created_at, pair_id) values (?,?,?,?,?,?,'chua',?,?,?)", b, d, toCh, 'nap', amount, fullNote, user.id, at, id1)).lastInsertRowid);
+      await run('update tc_cashbank set pair_id = ? where id = ?', id2, id1);
       return { id: id1, pair_id: id2 };
     });
   }));
@@ -664,13 +684,23 @@ export function createApp({ demo = false, syncSecret = '', sessionSecret = '', k
     const id = int(params.id, 'mã phiếu', { min: 1 }), reason = str(body.reason, 'lý do điều chỉnh', 300, true);
     const allowed = (await myBranches(user)).map(b => b.id);
     return await tx(async () => {
-      const old = await q1('select * from tc_cashbank where id = ? for update', id);
+      const peek = await q1('select id, pair_id from tc_cashbank where id = ?', id);
+      if (!peek) throw bad('Không tìm thấy phiếu', 404);
+      const lockIds = peek.pair_id ? [peek.id, peek.pair_id].sort((a, b) => a - b) : [peek.id];
+      const locked = await q('select * from tc_cashbank where id = any(?::int[]) order by id for update', lockIds);
+      const old = locked.find(r => r.id === id);
       if (!old) throw bad('Không tìm thấy phiếu', 404);
       if (!allowed.includes(old.branch_id)) throw bad('Bạn không có quyền điều chỉnh phiếu chi nhánh này', 403);
+      let partner = old.pair_id ? locked.find(r => r.id === old.pair_id) : null;
+      if (old.pair_id && !partner && !lockIds.includes(old.pair_id)) {
+        partner = await q1('select * from tc_cashbank where id = ? for update', old.pair_id);
+      }
       const newDate = await okDate(body.date ?? old.date, old.branch_id);
       const newCh = String(body.channel ?? old.channel); if (!CB_CHANNELS.has(newCh)) throw bad('Hình thức không hợp lệ');
       const newKind = String(body.kind ?? old.kind); if (!CB_KINDS.has(newKind)) throw bad('Loại giao dịch không hợp lệ');
-      const newAmt = newKind === 'dieuchinh' ? signedMoney(body.amount, 'số tiền điều chỉnh') : money(body.amount, 'số tiền', 1);
+      if (partner && newKind === 'dieuchinh') throw bad('Không thể đổi phiếu chuyển quỹ sang Điều chỉnh');
+      const rawAmt = body.amount ?? old.amount;
+      const newAmt = newKind === 'dieuchinh' ? signedMoney(rawAmt, 'số tiền điều chỉnh') : money(rawAmt, 'số tiền', 1);
       if (newKind === 'dieuchinh' && newAmt === 0) throw bad('Số tiền điều chỉnh phải khác 0');
       const newNote = str(body.note ?? old.note, 'ghi chú', 300, false), at = now().toISOString();
       await run('update tc_cashbank set date = ?, channel = ?, kind = ?, amount = ?, note = ?, updated_at = ?, updated_by = ? where id = ?', newDate, newCh, newKind, newAmt, newNote, at, user.id, id);
@@ -678,7 +708,16 @@ export function createApp({ demo = false, syncSecret = '', sessionSecret = '', k
       await run(`insert into tc_cashbank_log (branch_id, entry_id, action, channel, at, user_id, old_date, new_date, old_kind, new_kind, old_amount, new_amount, diff, old_reconciled, new_reconciled, old_note, new_note, reason)
         values (?, ?, 'edit', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
         old.branch_id, id, newCh, at, user.id, old.date, newDate, old.kind, newKind, Number(old.amount) || 0, newAmt, diff, old.reconciled, old.reconciled, old.note, newNote, reason);
-      return { ok: true };
+      if (partner) {
+        const pCh = newCh === 'tienmat' ? 'chuyenkhoan' : 'tienmat';
+        const pKind = newKind === 'rut' ? 'nap' : 'rut';
+        await run('update tc_cashbank set date = ?, channel = ?, kind = ?, amount = ?, note = ?, updated_at = ?, updated_by = ? where id = ?', newDate, pCh, pKind, newAmt, newNote, at, user.id, partner.id);
+        const pDiff = cbDeltaOf(pKind, newAmt) - cbDeltaOf(partner.kind, Number(partner.amount) || 0);
+        await run(`insert into tc_cashbank_log (branch_id, entry_id, action, channel, at, user_id, old_date, new_date, old_kind, new_kind, old_amount, new_amount, diff, old_reconciled, new_reconciled, old_note, new_note, reason)
+          values (?, ?, 'edit', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+          partner.branch_id, partner.id, pCh, at, user.id, partner.date, newDate, partner.kind, pKind, Number(partner.amount) || 0, newAmt, pDiff, partner.reconciled, partner.reconciled, partner.note, newNote, reason);
+      }
+      return { ok: true, pair_id: partner?.id ?? null };
     });
   }));
 
@@ -707,15 +746,27 @@ export function createApp({ demo = false, syncSecret = '', sessionSecret = '', k
     const id = int(params.id, 'mã phiếu', { min: 1 }), reason = str(body.reason, 'lý do xóa', 300, false);
     const allowed = (await myBranches(user)).map(b => b.id);
     return await tx(async () => {
-      const old = await q1('select * from tc_cashbank where id = ? for update', id);
+      const peek = await q1('select id, pair_id from tc_cashbank where id = ?', id);
+      if (!peek) throw bad('Không tìm thấy phiếu', 404);
+      const lockIds = peek.pair_id ? [peek.id, peek.pair_id].sort((a, b) => a - b) : [peek.id];
+      const locked = await q('select * from tc_cashbank where id = any(?::int[]) order by id for update', lockIds);
+      const old = locked.find(r => r.id === id);
       if (!old) throw bad('Không tìm thấy phiếu', 404);
       if (!allowed.includes(old.branch_id)) throw bad('Bạn không có quyền xóa phiếu chi nhánh này', 403);
-      const at = now().toISOString(), amt = Number(old.amount) || 0;
-      await run(`insert into tc_cashbank_log (branch_id, entry_id, action, channel, at, user_id, old_date, old_kind, old_amount, diff, old_reconciled, old_note, reason)
-        values (?, ?, 'delete', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-        old.branch_id, id, old.channel, at, user.id, old.date, old.kind, amt, -cbDeltaOf(old.kind, amt), old.reconciled, old.note, reason || 'Xóa phiếu');
-      await run('delete from tc_cashbank where id = ?', id);
-      return { ok: true };
+      let partner = old.pair_id ? locked.find(r => r.id === old.pair_id) : null;
+      if (old.pair_id && !partner && !lockIds.includes(old.pair_id)) {
+        partner = await q1('select * from tc_cashbank where id = ? for update', old.pair_id);
+      }
+      const at = now().toISOString();
+      const targets = partner ? [old, partner] : [old];
+      for (const row of targets) {
+        const amt = Number(row.amount) || 0;
+        await run(`insert into tc_cashbank_log (branch_id, entry_id, action, channel, at, user_id, old_date, old_kind, old_amount, diff, old_reconciled, old_note, reason)
+          values (?, ?, 'delete', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+          row.branch_id, row.id, row.channel, at, user.id, row.date, row.kind, amt, -cbDeltaOf(row.kind, amt), row.reconciled, row.note, reason || 'Xóa phiếu');
+      }
+      await run('delete from tc_cashbank where id = any(?::int[])', targets.map(r => r.id));
+      return { ok: true, deleted_ids: targets.map(r => r.id) };
     });
   }));
 
@@ -725,12 +776,15 @@ export function createApp({ demo = false, syncSecret = '', sessionSecret = '', k
     const ch = String(body.channel || ''); if (!CB_CHANNELS.has(ch)) throw bad('Hình thức phải là Tiền mặt hoặc Chuyển khoản');
     const actual = signedMoney(body.actual_balance, 'số tiền thực tế'), reason = str(body.reason, 'lý do điều chỉnh', 300, false);
     const khoC = b === KHOTONG.id && ch === 'chuyenkhoan' ? await loadKhoCum([b], t) : { daily: null, warn: '' };
+    if (b === KHOTONG.id && ch === 'chuyenkhoan' && khoC.warn) {
+      throw bad(`${khoC.warn}. Không thể đối chiếu số dư chuyển khoản Kho Tổng lúc này.`, 502);
+    }
     return await tx(async () => {
       await q1('select 1 from tc_branches where id = ? for update', b);
-      const mainMap = await mainBalancesByBranch(q, [b], t, khoC.daily);
+      const mainMap = await mainBalancesByBranch(q, [b], d, khoC.daily);
       const mainBal = ch === 'tienmat' ? mainMap.get(b).cash : mainMap.get(b).bank;
       const cbRow = await q1(`select coalesce(sum(case when kind = 'nap' then amount when kind = 'rut' then -amount else amount end), 0) v
-        from tc_cashbank where branch_id = ? and channel = ? and date <= ? ${SINCE('tc_cashbank')}`, b, ch, t);
+        from tc_cashbank where branch_id = ? and channel = ? and date <= ? ${SINCE('tc_cashbank')}`, b, ch, d);
       const cbDelta = Number(cbRow?.v || 0), book = mainBal + cbDelta, diff = actual - book;
       if (diff !== 0 && !reason) throw bad('Thiếu lý do điều chỉnh');
       const at = now().toISOString();
@@ -755,6 +809,7 @@ export function createApp({ demo = false, syncSecret = '', sessionSecret = '', k
       username = str(a.username, 'tên đăng nhập', 30).toLowerCase(); if (!USERNAME.test(username)) throw bad('Tên đăng nhập 3 đến 30 ký tự, chỉ gồm chữ không dấu, số, . _ -');
       if (a.password) { if (String(a.password).length < 6) throw bad('Mật khẩu tối thiểu 6 ký tự'); pwHash = await hashPw(String(a.password)); }
     }
+    let revokedId = null;
     await tx(async () => {
       if (branches.length) {
         await run(`insert into tc_branches (id, name, address, active)
@@ -773,10 +828,11 @@ export function createApp({ demo = false, syncSecret = '', sessionSecret = '', k
           await run('update tc_users set name = ?, branch_id = ?, role = ?, active = ? where id = ?', name, bid, role, active, old.id);
           if (pwHash) await run('update tc_users set pass = ? where id = ?', pwHash, old.id);
           if (!active || pwHash) await run('delete from tc_sessions where user_id = ?', old.id);
-          markRevoked(SC_SCOPE, old.id);
+          revokedId = old.id;
         } else { if (!pwHash) throw bad('Mật khẩu tối thiểu 6 ký tự'); await run('insert into tc_users (username, name, role, pass, branch_id, active) values (?,?,?,?,?,?)', username, name, role, pwHash, bid, active); }
       }
     });
+    if (revokedId) await persistRevoke(cur(), SC_SCOPE, revokedId);
     return { ok: true };
   }
 
@@ -849,7 +905,7 @@ export function createApp({ demo = false, syncSecret = '', sessionSecret = '', k
         if (M === 'POST') { body = await readBody(request); const origin = request.headers.get('origin'); if (origin && new URL(origin).host !== url.host) throw bad('Nguồn gửi không hợp lệ', 403); }
         const hdr = new Headers(), res = { setHeader: (k, v) => hdr.append(k, v) };
         const isSession = P === '/api/auth/session' && M === 'GET';
-        const forceDb = P === '/api/auth/me' || isSession || P === '/api/auth/password';
+        const forceDb = (M !== 'GET' && M !== 'HEAD') || P === '/api/auth/me' || isSession || P === '/api/auth/password';
         const req = { headers: Object.fromEntries(request.headers) }, user = (route.r.open && !isSession) ? null : await userFrom(req, { forceDb, hdr });
         if (!route.r.open && !user) {
           const eh = new Headers({ 'Cache-Control': 'no-store' });

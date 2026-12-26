@@ -103,15 +103,16 @@ export async function fetchKho(base, secret, days, fetchFn = fetch, tongUrl = ''
 // Đọc trực tiếp Shared Postgres (chỉ-đọc, 1-1 với kkSummary và khoSummary), bỏ gọi HTTP chéo Worker.
 export async function readKkDirect(q, days, branch, today) {
   const d = Math.min(Math.max(Number(days) || 7, 1), 90), from = addDays(today, -(d - 1)), b = Number(branch) || 0;
+  const fromStart = `${from}T00:00:00+07:00`, toEnd = `${addDays(today, 1)}T00:00:00+07:00`;
   const rows = await q(`with
     br as (select id, name from kk_branches where active = 1 and (?::int = 0 or id = ?::int)),
-    w  as (select branch_id, coalesce(sum(qty * price), 0) v from kk_waste where status = 'duyet' and substr(decided_at, 1, 10) between ? and ? and (?::int = 0 or branch_id = ?::int) group by branch_id),
+    w  as (select branch_id, coalesce(sum(qty * price), 0) v from kk_waste where status = 'duyet' and decided_at is not null and decided_at <> '' and decided_at::timestamptz >= ?::timestamptz and decided_at::timestamptz < ?::timestamptz and (?::int = 0 or branch_id = ?::int) group by branch_id),
     u  as (select branch_id, coalesce(sum(used_qty * price), 0) v from kk_closes where date between ? and ? and (?::int = 0 or branch_id = ?::int) group by branch_id),
     s  as (select branch_id, coalesce(sum((open_qty + in_qty - huy_qty) * price), 0) v from kk_stock where (?::int = 0 or branch_id = ?::int) group by branch_id)
     select br.name, coalesce(w.v, 0) waste, coalesce(u.v, 0) used, coalesce(s.v, 0) stock
     from br left join w on w.branch_id = br.id left join u on u.branch_id = br.id left join s on s.branch_id = br.id
     order by br.id`,
-    b, b, from, today, b, b, from, today, b, b, b, b);
+    b, b, fromStart, toEnd, b, b, from, today, b, b, b, b);
   return new Map(rows.map(r => [r.name, { waste: r0(r.waste), used: r0(r.used), stock: r0(r.stock) }]));
 }
 
@@ -138,7 +139,7 @@ export async function readTongDirect(q, days, today, { dailyDays = days } = {}) 
     q(`select
         coalesce((select sum(-m.delta * m.unit_cost) from stock_moves m where m.reason = 'huy_hang' and m.created_at >= ?::timestamptz), 0) as wo,
         coalesce((select sum(stock * cost) from products where active = 1), 0) as stock_v,
-        coalesce((select sum(greatest(total - paid, 0)) from orders where status <> 'da_huy'), 0) as recv_v,
+        coalesce((select sum(greatest(total - paid, 0)) from orders where status not in ('cho_xac_nhan', 'da_huy')), 0) as recv_v,
         coalesce((select sum(greatest(total - paid, 0)) from stock_ins), 0) as pay_v`,
       rangeStart),
   ]);

@@ -263,7 +263,7 @@ function openCbAdjustBal(data, done) {
 
 function openCbAdjustRow(row, done) {
   const isAdj = row.kind === 'dieuchinh';
-  const d = modal(`<h2>Sửa phiếu #${row.id}</h2><form id="f"><div class="form-grid">
+  const d = modal(`<h2>Sửa phiếu #${row.id}</h2>${row.pair_id ? '<p class="muted" style="margin:0 0 10px">Phiếu chuyển quỹ gồm 2 vế ghép cặp — sửa phiếu này sẽ tự đồng bộ vế đối ứng.</p>' : ''}<form id="f"><div class="form-grid">
     ${dateInput('d', row.date)}
     <p><label for="ch">Hình thức</label><select id="ch"><option value="tienmat" ${row.channel === 'tienmat' ? 'selected' : ''}>Tiền mặt</option><option value="chuyenkhoan" ${row.channel === 'chuyenkhoan' ? 'selected' : ''}>Chuyển khoản</option></select></p>
     <p><label for="k">Loại</label><select id="k">${isAdj ? '<option value="dieuchinh" selected>Điều chỉnh</option>' : `<option value="nap" ${row.kind === 'nap' ? 'selected' : ''}>Chuyển vào (+)</option><option value="rut" ${row.kind === 'rut' ? 'selected' : ''}>Chuyển ra (−)</option>`}</select></p>
@@ -361,7 +361,7 @@ async function tienMatCk(el, signal) {
     $('#fch', el).onchange = e => { cbFl.channel = e.target.value; again(); };
     $('#fk', el).onchange = e => { cbFl.kind = e.target.value; again(); };
     $$('[data-adj]', el).forEach(b => b.onclick = () => { const row = d.rows.find(x => String(x.id) === b.dataset.adj); if (row) openCbAdjustRow(row, again); });
-    $$('[data-del]', el).forEach(b => b.onclick = safe(async () => { if (await confirmBox('Xóa phiếu này?')) { await post(`/api/cashbank/${b.dataset.del}/delete`, {}); clearReportMem(); toast('Đã xóa'); again(); } }));
+    $$('[data-del]', el).forEach(b => b.onclick = safe(async () => { const row = d.rows.find(x => String(x.id) === b.dataset.del); if (await confirmBox(row?.pair_id ? 'Xóa cả cặp phiếu chuyển quỹ này?' : 'Xóa phiếu này?')) { await post(`/api/cashbank/${b.dataset.del}/delete`, {}); clearReportMem(); toast('Đã xóa'); again(); } }));
   }
 }
 

@@ -1,7 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { createCloudApp } from './cloud-env.js';
-import { KHOTONG } from '../src/cloud/report.js';
+import { KHOTONG, readKkDirect, readTongDirect } from '../src/cloud/report.js';
 
 const vnDay = n => new Date(Date.now() + 7 * 3600e3 + n * 86400e3).toISOString().slice(0, 10);
 const today = () => vnDay(0);
@@ -167,7 +167,7 @@ test('Phân quyền chặt (RBAC): Leader bị chặn 403; Quản lý chi nhánh
     assert.equal((await ql1('POST', `/api/cashbank/${qlBal.data.entry_id}/delete`, { reason: 'Tìm thấy 50k' })).status, 200);
     qlCb = (await ql1('GET', '/api/cashbank')).data;
     assert.equal(qlCb.summary.adj_cash, 1550000); // 2.000k - 450k
-    assert.equal(qlCb.summary.adj_bank, 1400000); // 1.000k + 400k
+    assert.equal(qlCb.summary.adj_bank, 1450000); // 1.000k + 450k (vế đối ứng tự đồng bộ theo pair_id)
 
     // Kế Toán kt1 KHÔNG được tạo/sửa/đối chiếu/xóa ở Q3 (branch 2)
     assert.equal((await kt1('POST', '/api/cashbank', { branch_id: 2, date: today(), kind: 'tm_sang_ck', amount: 100000 })).status, 403);
@@ -357,5 +357,112 @@ test('Chịu lỗi 42P01: nếu chưa chạy SQL 05 thì /api/cashbank trả 503
     assert.match(rCb.data.error, /05-tien-mat-chuyen-khoan\.sql/);
     const rRep = await admin('GET', '/api/report?period=7');
     assert.equal(rRep.status, 200);
+  } finally { s.close(); }
+});
+
+test('Chuyển quỹ ghép cặp (pair_id): sửa/đổi chiều/xóa tự đồng bộ cả 2 vế và bảo toàn tổng tiền', async () => {
+  const s = await boot();
+  try {
+    const admin = await s.as('admin', 1), ql1 = await s.as('ql1');
+    assert.equal((await ql1('POST', '/api/revenue', { date: today(), cash: 3000000, transfer: 1000000 })).status, 200);
+    const sw = await admin('POST', '/api/cashbank', { branch_id: 1, date: today(), kind: 'tm_sang_ck', amount: 500000, note: 'Nộp NH' });
+    assert.equal(sw.status, 200);
+    // Không cho đổi vế chuyển quỹ sang Điều chỉnh
+    assert.equal((await admin('POST', `/api/cashbank/${sw.data.id}/adjust`, { kind: 'dieuchinh', amount: 500000, reason: 'thử' })).status, 400);
+    // Sửa số tiền & đảo chiều từ TM->CK sang CK->TM
+    const adj = await admin('POST', `/api/cashbank/${sw.data.id}/adjust`, { channel: 'chuyenkhoan', kind: 'rut', amount: 300000, note: 'Rút NH', reason: 'Nhập nhầm chiều' });
+    assert.equal(adj.status, 200);
+    assert.equal(adj.data.pair_id, sw.data.pair_id);
+    let cb = (await admin('GET', '/api/cashbank')).data;
+    assert.equal(cb.summary.adj_cash, 3300000); // 3.0tr + 300k
+    assert.equal(cb.summary.adj_bank, 700000);  // 1.0tr - 300k
+    assert.equal(cb.summary.adj_total, 4000000); // tổng không thay đổi
+    assert.equal(cb.log.filter(l => l.action === 'edit').length, 2);
+
+    // Xóa 1 vế -> tự xóa cả 2 vế và ghi log cả 2
+    const del = await admin('POST', `/api/cashbank/${sw.data.pair_id}/delete`, { reason: 'Hủy chuyển quỹ' });
+    assert.equal(del.status, 200);
+    assert.equal(del.data.deleted_ids.length, 2);
+    cb = (await admin('GET', '/api/cashbank')).data;
+    assert.equal(cb.rows.length, 0);
+    assert.equal(cb.summary.adj_cash, 3000000);
+    assert.equal(cb.summary.adj_bank, 1000000);
+    assert.equal(cb.log.filter(l => l.action === 'delete').length, 2);
+  } finally { s.close(); }
+});
+
+test('Đối chiếu số dư ngày cũ tính book theo đúng ngày d (không lấy doanh thu sau d), và báo 502 khi mất Kho Tổng', async () => {
+  const s = await boot();
+  try {
+    const admin = await s.as('admin', 1), ql1 = await s.as('ql1');
+    const d1 = yesterday(), d0 = today();
+    assert.equal((await ql1('POST', '/api/revenue', { date: d1, cash: 1000000, transfer: 0 })).status, 200);
+    assert.equal((await ql1('POST', '/api/revenue', { date: d0, cash: 2000000, transfer: 0 })).status, 200);
+    // Đối chiếu cuối ngày hôm qua (d1): book tại d1 là 1.000.000 (không tính 2.000.000 của d0) -> thực tế 900.000 => diff = -100.000
+    const rec = await admin('POST', '/api/cashbank/reconcile-balance', { branch_id: 1, date: d1, channel: 'tienmat', actual_balance: 900000, reason: 'Kiểm quỹ cuối ngày hôm qua' });
+    assert.equal(rec.status, 200);
+    assert.equal(rec.data.book, 1000000);
+    assert.equal(rec.data.diff, -100000);
+    // Số dư hiện tại (sau d0) = 1tr - 100k + 2tr = 2.900.000
+    const cb = (await admin('GET', '/api/cashbank')).data;
+    assert.equal(cb.summary.adj_cash, 2900000);
+  } finally { s.close(); }
+
+  // Khi Kho Tổng lỗi mạng -> reconcile-balance chuyển khoản của Kho Tổng phải trả 502, không ghi diff sai
+  const failFetch = async url => {
+    if (String(url).startsWith('http://kt')) throw new Error('ECONNREFUSED');
+    return { ok: true, json: async () => ({ tables: [{ title: 'Theo chi nhánh', rows: KHO_ROWS }] }) };
+  };
+  const { server, db } = await createCloudApp({
+    syncSecret: 's', fetchFn: failFetch, khoUrl: 'http://kk', khoTongUrl: 'http://kt',
+    seed: async ({ run }) => { await run("insert into tc_branches (id, name) values (1, 'Q1')"); },
+  });
+  await new Promise(r => server.listen(0, r));
+  try {
+    const base = `http://localhost:${server.address().port}`;
+    const r0 = await fetch(base + '/api/auth/login', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ username: 'admin', password: 'demo1234' }) });
+    const cookie = r0.headers.get('set-cookie').split(';')[0];
+    const r = await fetch(base + '/api/cashbank/reconcile-balance', {
+      method: 'POST', headers: { 'Content-Type': 'application/json', cookie },
+      body: JSON.stringify({ branch_id: KHOTONG.id, date: today(), channel: 'chuyenkhoan', actual_balance: 5000000, reason: 'Kiểm NH kho' }),
+    });
+    assert.equal(r.status, 502);
+  } finally { server.closeAllConnections(); server.close(); db.close(); }
+});
+
+test('readTongDirect loại trừ đơn cho_xac_nhan khỏi công nợ phải thu; readKkDirect lọc kk_waste theo múi giờ VN', async () => {
+  const s = await boot();
+  try {
+    await s.pg.exec(`
+      create table orders (id serial primary key, channel text, status text, total bigint, paid bigint, created_at timestamptz, updated_at timestamptz);
+      create table order_items (order_id int, price bigint, cost bigint, qty numeric);
+      create table stock_moves (reason text, delta numeric, unit_cost bigint, created_at timestamptz);
+      create table products (active int, stock numeric, cost bigint);
+      create table stock_ins (total bigint, paid bigint);
+      create table kk_branches (id int primary key, name text, active int);
+      create table kk_waste (branch_id int, status text, qty numeric, price bigint, decided_at text);
+      create table kk_closes (branch_id int, date text, used_qty numeric, price bigint);
+      create table kk_stock (branch_id int, open_qty numeric, in_qty numeric, huy_qty numeric, price bigint);
+    `);
+    await s.pg.exec(`
+      insert into orders (channel, status, total, paid, created_at, updated_at) values
+        ('online', 'cho_xac_nhan', 900000, 0, now(), now()),
+        ('online', 'da_huy', 800000, 0, now(), now()),
+        ('online', 'dang_giao', 500000, 100000, now(), now()),
+        ('quay', 'hoan_thanh', 300000, 50000, now(), now());
+      insert into kk_branches (id, name, active) values (1, 'Q1', 1);
+      -- 2026-12-25T18:00:00.000Z = 2026-12-26 01:00:00 giờ VN (+07) -> phải tính vào ngày 2026-12-26, KHÔNG phải 2026-12-25
+      insert into kk_waste (branch_id, status, qty, price, decided_at) values
+        (1, 'duyet', 2, 50000, '2026-12-25T18:00:00.000Z'),
+        (1, 'duyet', 1, 30000, '2026-12-25T16:30:00.000Z');
+    `);
+    const q = (sql, ...args) => s.pg.query(sql.replace(/\?/g, (_, i) => '$' + (++i)), args).then(r => r.rows);
+    const qParam = (sql, ...args) => { let idx = 0; return s.pg.query(sql.replace(/\?/g, () => '$' + (++idx)), args).then(r => r.rows); };
+    const tong = await readTongDirect(qParam, 7, '2026-12-26');
+    assert.equal(tong.receivable, 650000, 'chỉ tính dang_giao (400k) + hoan_thanh (250k), loại cho_xac_nhan & da_huy');
+    const kk26 = await readKkDirect(qParam, 1, 1, '2026-12-26');
+    assert.equal(kk26.get('Q1').waste, 100000, '01:00 sáng VN ngày 26/12 phải nằm trong ngày 26/12');
+    const kk25 = await readKkDirect(qParam, 1, 1, '2026-12-25');
+    assert.equal(kk25.get('Q1').waste, 30000, '23:30 tối VN ngày 25/12 phải nằm trong ngày 25/12');
   } finally { s.close(); }
 });

@@ -1,11 +1,12 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { createCloudApp } from './cloud-env.js';
+import { clearRevokeCache, syncRevocations } from '../src/cloud/session-cookie.js';
 
 const today = new Date(Date.now() + 7 * 3600e3).toISOString().slice(0, 10);
 
 test('Cụm 2 Tài Chính: sc_tc giảm 1 DB query & CTE /api/fund, /api/cashbank, /api/cashbank/report đúng số liệu', async () => {
-  const { db, app, rawDb } = await createCloudApp({
+  const { db, app, pg, rawDb } = await createCloudApp({
     syncSecret: 'sec-tc-perf',
     seed: async ({ run, hashPw }) => {
       await run("insert into tc_branches (id, name) values (1, 'Kẻng Q1'), (2, 'Kẻng Q3')");
@@ -75,6 +76,25 @@ test('Cụm 2 Tài Chính: sc_tc giảm 1 DB query & CTE /api/fund, /api/cashban
     // Tampered sc_tc falls back cleanly
     const tRes = await app.handle(new Request('https://tc.test/api/fund?branch=1', { headers: { Cookie: `${adm.sid}; sc_tc=tampered.value` } }), { db: countedDb });
     assert.equal(tRes.status, 200);
+
+    // Thu hồi phiên xuyên isolate: /internal/sync khóa ql1 -> POST chặn ngay 401, GET chặn sau sync
+    await pg.exec('create table if not exists app_session_revokes (scope text not null, user_id int not null default 0, revoked_at bigint not null, primary key (scope, user_id))');
+    const synRes = await app.handle(new Request('https://tc.test/internal/sync', {
+      method: 'POST', headers: { 'Content-Type': 'application/json', 'X-Sync-Secret': 'sec-tc-perf' },
+      body: JSON.stringify({ branches: [], account: { username: 'ql1', name: 'QL Q1', role: 'quanly', branch_id: 1, active: false } }),
+    }), { db: rawDb });
+    assert.equal(synRes.status, 200);
+    clearRevokeCache();
+    const postRev = await app.handle(new Request('https://tc.test/api/revenue', {
+      method: 'POST', headers: { 'Content-Type': 'application/json', Cookie: `${ql1.sid}; ${ql1.sc}` },
+      body: JSON.stringify({ date: today, cash: 1000, transfer: 0 }),
+    }), { db: rawDb });
+    assert.equal(postRev.status, 401);
+    await syncRevocations(rawDb, 'tc', { force: true });
+    const getRev = await app.handle(new Request('https://tc.test/api/revenue', {
+      headers: { Cookie: `${ql1.sid}; ${ql1.sc}` },
+    }), { db: rawDb });
+    assert.equal(getRev.status, 401);
   } finally {
     await db.close();
   }
