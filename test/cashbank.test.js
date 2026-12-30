@@ -175,18 +175,18 @@ test('Phân quyền chặt (RBAC): Leader bị chặn 403; Quản lý chi nhánh
     assert.equal((await kt1('POST', `/api/cashbank/${q3Entry.data.id}/adjust`, { amount: 200000, reason: 'sửa lậu' })).status, 403);
     assert.equal((await kt1('POST', `/api/cashbank/${q3Entry.data.id}/delete`, {})).status, 403);
 
-    // Kế Toán kt1 thao tác bình thường trên Q1 (1) và Kho Tổng (9001), và main_bank của Kho Tổng tự lấy 4.200.000 từ Kho Tổng!
+    // Kế Toán kt1 thao tác bình thường trên Q1 (1) và Kho Tổng (9001), và main_bank của Kho Tổng KHÔNG cộng tiền bán hàng Kho Tổng
     const ktKho = await s.as('kt1', KHOTONG.id);
     const cbKho0 = (await ktKho('GET', '/api/cashbank')).data;
-    assert.equal(cbKho0.summary.main_bank, 4200000);
-    assert.equal(cbKho0.summary.adj_bank, 4200000);
+    assert.equal(cbKho0.summary.main_bank, 0);
+    assert.equal(cbKho0.summary.adj_bank, 0);
 
     const ktSw = await ktKho('POST', '/api/cashbank', { branch_id: KHOTONG.id, date: today(), kind: 'ck_sang_tm', amount: 1200000, note: 'Rút tiền mặt chi lương kho' });
     assert.equal(ktSw.status, 200);
     assert.ok(ktSw.data.id && ktSw.data.pair_id);
     const cbKho1 = (await ktKho('GET', '/api/cashbank')).data;
-    assert.equal(cbKho1.summary.main_bank, 4200000); // bảng chính không đổi
-    assert.equal(cbKho1.summary.adj_bank, 3000000);  // 4.2tr - 1.2tr
+    assert.equal(cbKho1.summary.main_bank, 0); // bảng chính không đổi
+    assert.equal(cbKho1.summary.adj_bank, -1200000); // 0 - 1.2tr
     assert.equal(cbKho1.summary.adj_cash, 1200000);  // 0 + 1.2tr
     assert.equal(cbKho1.summary.period_swap_total, 1200000);
   } finally { s.close(); }
@@ -391,7 +391,7 @@ test('Chuyển quỹ ghép cặp (pair_id): sửa/đổi chiều/xóa tự đồ
   } finally { s.close(); }
 });
 
-test('Đối chiếu số dư ngày cũ tính book theo đúng ngày d (không lấy doanh thu sau d), và báo 502 khi mất Kho Tổng', async () => {
+test('Đối chiếu số dư ngày cũ tính book theo đúng ngày d (không lấy doanh thu sau d), và không phụ thuộc Kho Tổng', async () => {
   const s = await boot();
   try {
     const admin = await s.as('admin', 1), ql1 = await s.as('ql1');
@@ -408,7 +408,7 @@ test('Đối chiếu số dư ngày cũ tính book theo đúng ngày d (không l
     assert.equal(cb.summary.adj_cash, 2900000);
   } finally { s.close(); }
 
-  // Khi Kho Tổng lỗi mạng -> reconcile-balance chuyển khoản của Kho Tổng phải trả 502, không ghi diff sai
+  // Khi Kho Tổng lỗi mạng -> đối chiếu chuyển khoản Kho Tổng vẫn chạy (chỉ tính số nhập trên Tài Chính)
   const failFetch = async url => {
     if (String(url).startsWith('http://kt')) throw new Error('ECONNREFUSED');
     return { ok: true, json: async () => ({ tables: [{ title: 'Theo chi nhánh', rows: KHO_ROWS }] }) };
@@ -426,7 +426,7 @@ test('Đối chiếu số dư ngày cũ tính book theo đúng ngày d (không l
       method: 'POST', headers: { 'Content-Type': 'application/json', cookie },
       body: JSON.stringify({ branch_id: KHOTONG.id, date: today(), channel: 'chuyenkhoan', actual_balance: 5000000, reason: 'Kiểm NH kho' }),
     });
-    assert.equal(r.status, 502);
+    assert.equal(r.status, 200);
   } finally { server.closeAllConnections(); server.close(); db.close(); }
 });
 

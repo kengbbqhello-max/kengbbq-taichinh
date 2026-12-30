@@ -92,15 +92,16 @@ function paintTongQuan(el, r) {
 const viewOnlyTong = () => me.chain ? '<div class="notice">Tài khoản tổng chỉ xem (và nạp tiền vào TK chi tiêu). Dùng ô "Chi nhánh" phía trên để xem từng chi nhánh hoặc cả chuỗi.</div>' : '';
 
 // ================= BA FORM NHẬP (dùng cho trang riêng và 3 nút nhập nhanh ở Tổng quan) =================
+const REV_SOURCES = ['Bán hàng', 'Dịch vụ', 'Cho thuê', 'Thanh lý', 'Khác']; // khớp với src/cloud/report.js
 // Mỗi hàm vẽ form vào host, gọi done() sau khi lưu.
 async function revenueForm(host, done, preloaded = null) {
   const list = preloaded ?? await api(`/api/revenue?from=${addDays(today(), -29)}&to=${today()}`);
-  host.innerHTML = `<form id="f"><div class="form-grid">${pickSel()}${dateInput('d')}${mny('c', 'Tiền mặt (₫)')}${mny('t', 'Chuyển khoản (₫)')}<p><label for="n">Ghi chú</label><input id="n" maxlength="300" placeholder="Ví dụ: cuối tuần đông khách"></p><p><button class="primary" style="width:100%">Lưu doanh thu</button></p></div><p class="muted" id="tot" style="margin:10px 0 0"></p><p class="muted" id="kn" hidden style="margin:6px 0 0">Kho Tổng: doanh thu bán hàng tự lấy từ trang Kho Tổng (chuyển khoản). Ở đây chỉ nhập doanh thu dịch vụ khác và bắt buộc ghi chú.</p></form>`;
+  host.innerHTML = `<form id="f"><div class="form-grid">${pickSel()}${dateInput('d')}<p><label for="s">Nguồn thu</label><select id="s">${REV_SOURCES.map(s => `<option>${s}</option>`).join('')}</select></p>${mny('c', 'Tiền mặt (₫)')}${mny('t', 'Chuyển khoản (₫)')}<p><label for="n">Ghi chú</label><input id="n" maxlength="300" placeholder="Ví dụ: cuối tuần đông khách"></p><p><button class="primary" style="width:100%">Lưu doanh thu</button></p></div><p class="muted" id="tot" style="margin:10px 0 0"></p></form>`;
   const f = $('#f', host); bindMoney(f);
-  const upd = () => { $('#tot', f).textContent = `Tổng doanh thu ngày: ${vnd(mv($('#c', f)) + mv($('#t', f)))}`; }, fill = () => { const x = list.find(r => r.date === $('#d', f).value && (!$('#b', f) || String(r.branch_id) === $('#b', f).value)); setMny($('#c', f), x?.cash); setMny($('#t', f), x?.transfer); $('#n', f).value = x?.note || ''; upd(); };
-  const isKho = () => $('#b', f)?.value === String(me.kho_id), kn = () => { $('#kn', f).hidden = !isKho(); $('#n', f).required = isKho(); };
-  $('#d', f).onchange = fill; if ($('#b', f)) $('#b', f).onchange = () => { fill(); kn(); }; kn(); f.oninput = upd; fill();
-  f.onsubmit = safe(async e => { e.preventDefault(); await post('/api/revenue', { branch_id: $('#b', f)?.value, date: $('#d', f).value, cash: mv($('#c', f)), transfer: mv($('#t', f)), note: $('#n', f).value }); clearReportMem(); toast('Đã lưu doanh thu'); done(); });
+  const day = () => list.filter(r => r.date === $('#d', f).value && (!$('#b', f) || String(r.branch_id) === $('#b', f).value));
+  const upd = () => { const others = day().filter(r => r.source !== $('#s', f).value).reduce((s, r) => s + r.total, 0); $('#tot', f).textContent = `Tổng doanh thu ngày: ${vnd(others + mv($('#c', f)) + mv($('#t', f)))}`; }, fill = () => { const x = day().find(r => r.source === $('#s', f).value); $('#n', f).required = $('#s', f).value === 'Khác'; setMny($('#c', f), x?.cash); setMny($('#t', f), x?.transfer); $('#n', f).value = x?.note || ''; upd(); };
+    $('#d', f).onchange = $('#s', f).onchange = fill; if ($('#b', f)) $('#b', f).onchange = fill; f.oninput = upd; fill();
+  f.onsubmit = safe(async e => { e.preventDefault(); await post('/api/revenue', { branch_id: $('#b', f)?.value, date: $('#d', f).value, source: $('#s', f).value, cash: mv($('#c', f)), transfer: mv($('#t', f)), note: $('#n', f).value }); clearReportMem(); toast('Đã lưu doanh thu'); done(); });
   return list;
 }
 function spendForm(host, done) { // chi tiêu = chi phí mua hàng, trừ vào TK chi tiêu
@@ -124,14 +125,14 @@ const quick = (kind, done) => { const t = { rev: ['Nhập doanh thu', revenueFor
 // ================= DOANH THU =================
 async function doanhThu(el, signal) {
   const list = await api(`/api/revenue?from=${addDays(today(), -29)}&to=${today()}`, { signal }), sum = f => list.reduce((s, x) => s + x[f], 0);
-  el.innerHTML = `<div class="page-head"><div><h1>Doanh thu</h1><div class="upd">Mỗi ngày nhập một lần, tách tiền mặt và chuyển khoản. Nhập lại cùng ngày sẽ ghi đè. Riêng Kho Tổng: doanh thu bán hàng tự lấy từ trang Kho Tổng (chuyển khoản); ở đây chỉ nhập doanh thu dịch vụ khác kèm ghi chú.</div></div></div>${viewOnly()}
+  el.innerHTML = `<div class="page-head"><div><h1>Doanh thu</h1><div class="upd">Mỗi ngày nhập được nhiều nguồn thu, tách tiền mặt và chuyển khoản. Nhập lại cùng ngày, cùng nguồn sẽ ghi đè.</div></div></div>${viewOnly()}
     ${canWrite() ? '<div class="card" id="fh"></div>' : ''}
-    <div class="card"><h2>${gi('cash')} 30 ngày gần nhất</h2>${list.length ? `<div class="table-wrap"><table><thead><tr><th>Ngày</th>${multi() ? '<th>Chi nhánh</th>' : ''}<th class="num">Tiền mặt</th><th class="num">Chuyển khoản</th><th class="num">Tổng</th><th>Ghi chú</th><th>Người nhập</th>${canWrite() ? '<th></th>' : ''}</tr></thead>
-      <tbody>${list.map(x => `<tr><td>${dow(x.date)} ${dmyFull(x.date)}</td>${multi() ? `<td>${esc(x.branch)}</td>` : ''}<td class="num">${vnd(x.cash)}</td><td class="num">${vnd(x.transfer)}</td><td class="num"><b>${vnd(x.total)}</b></td><td>${esc(x.note)}</td><td>${esc(x.by_name || '')}</td>${canWrite() ? `<td><button class="icon-btn" data-x="${x.id}" aria-label="Xóa">${ic('trash')}</button></td>` : ''}</tr>`).join('')}
-      <tr class="sum"><td>Cộng</td>${multi() ? '<td></td>' : ''}<td class="num">${vnd(sum('cash'))}</td><td class="num">${vnd(sum('transfer'))}</td><td class="num">${vnd(sum('total'))}</td><td colspan="${canWrite() ? 3 : 2}"></td></tr></tbody></table></div>` : '<p class="empty">Chưa có doanh thu nào.</p>'}</div>`;
+    <div class="card"><h2>${gi('cash')} 30 ngày gần nhất</h2>${list.length ? `<div class="table-wrap"><table><thead><tr><th>Ngày</th>${multi() ? '<th>Chi nhánh</th>' : ''}<th>Nguồn thu</th><th class="num">Tiền mặt</th><th class="num">Chuyển khoản</th><th class="num">Tổng</th><th>Ghi chú</th><th>Người nhập</th>${canWrite() ? '<th></th>' : ''}</tr></thead>
+      <tbody>${list.map(x => `<tr><td>${dow(x.date)} ${dmyFull(x.date)}</td>${multi() ? `<td>${esc(x.branch)}</td>` : ''}<td>${esc(x.source)}</td><td class="num">${vnd(x.cash)}</td><td class="num">${vnd(x.transfer)}</td><td class="num"><b>${vnd(x.total)}</b></td><td>${esc(x.note)}</td><td>${esc(x.by_name || '')}</td>${canWrite() ? `<td><button class="icon-btn" data-x="${x.id}" aria-label="Xóa">${ic('trash')}</button></td>` : ''}</tr>`).join('')}
+      <tr class="sum"><td>Cộng</td>${multi() ? '<td></td>' : ''}<td></td><td class="num">${vnd(sum('cash'))}</td><td class="num">${vnd(sum('transfer'))}</td><td class="num">${vnd(sum('total'))}</td><td colspan="${canWrite() ? 3 : 2}"></td></tr></tbody></table></div>` : '<p class="empty">Chưa có doanh thu nào.</p>'}</div>`;
   if (canWrite()) {
     revenueForm($('#fh', el), () => doanhThu(el), list);
-    $$('[data-x]', el).forEach(b => b.onclick = safe(async () => { if (await confirmBox('Xóa doanh thu của ngày này?')) { await post(`/api/revenue/${b.dataset.x}/delete`); clearReportMem(); doanhThu(el); } }));
+    $$('[data-x]', el).forEach(b => b.onclick = safe(async () => { if (await confirmBox('Xóa dòng doanh thu này?')) { await post(`/api/revenue/${b.dataset.x}/delete`); clearReportMem(); doanhThu(el); } }));
   }
 }
 
@@ -391,8 +392,8 @@ function cbExcelSheet(cbR) {
 }
 function matrix(t, r) {
   const cols = [...r.cols, ...(r.cols.length > 1 ? [r.total] : [])], row = (label, f, kind = 'money') => ({ label, kind, vals: cols.map(f) }), subs = list => list.filter(o => cols.some(c => c.ops[o])).map(o => row(o, c => c.ops[o], 'sub'));
-  if (t === 'kqkd') return { cols, rows: [row('Doanh thu bán hàng', c => c.revenue, 'sum'), row('Tiền mặt', c => c.rev_cash, 'sub'), row('Chuyển khoản', c => c.rev_transfer, 'sub'), ...(cols.some(c => c.rev_auto) ? [row('Trong đó từ Kho Tổng (tự lấy, chuyển khoản)', c => c.rev_auto, 'sub')] : []),
-    row('Giá vốn hàng bán (theo kiểm kho)', c => c.cogs), row('Xuất dùng', c => c.cogs_used, 'sub'), row('Hàng hủy đã duyệt', c => c.cogs_waste, 'sub'), row('LÃI GỘP', c => c.gross, 'sum'), row('Biên lãi gộp', c => c.gross_pct, 'pct'),
+  if (t === 'kqkd') return { cols, rows: [row('Tổng doanh thu', c => c.revenue, 'sum'), ...REV_SOURCES.map(s => row(s, c => c.rev_src?.[s] || 0, 'sub')), row('Tiền mặt', c => c.rev_cash, 'sub'), row('Chuyển khoản', c => c.rev_transfer, 'sub'), 
+    row('Giá vốn hàng bán (theo kiểm kho)', c => c.cogs), row('Xuất dùng', c => c.cogs_used, 'sub'), row('Hàng hủy đã duyệt', c => c.cogs_waste, 'sub'), row('LÃI GỘP (bán hàng)', c => c.gross, 'sum'), row('Biên lãi gộp', c => c.gross_pct, 'pct'), row('Doanh thu khác (cộng vào lãi ròng)', c => c.rev_other),
     row('Chi phí mua hàng (biến đổi)', c => c.mua_total), ...subs(me.chitieu.slice(1)), row('Chi phí vận hành', c => c.van_total), ...subs(me.op), row('Tổng chi phí', c => c.op_total, 'sum'),
     row('LÃI RÒNG', c => c.net, 'sum'), row('Biên lãi ròng', c => c.net_pct, 'pct'), row('Theo dõi: Mua hàng nhập kho (không trừ vào lãi, giá vốn đã tính theo kiểm kho)', c => c.purchases, 'sub')] };
   if (t === 'dongtien') return { cols, rows: [row('Số dư đầu kỳ ghi sổ (tiền mặt + ngân hàng, nếu đã nhập)', c => c.open_cash + c.open_bank, 'sub'), row('Thu tiền mặt', c => c.rev_cash), row('Thu chuyển khoản', c => c.rev_transfer), row('TỔNG THU', c => c.revenue, 'sum'), row('Chi tiền mặt', c => c.out_cash), row('Chi chuyển khoản (gồm nạp tiền chi tiêu)', c => c.out_bank),
@@ -434,7 +435,7 @@ function paintBaoCao(el, r, cbR = null, cbLoading = false) {
   const cbSub = cbR && !cbR.error
     ? (cbR.mode === 'all' ? `Lũy kế đến ${dmyFull(cbR.to)}` : (cbR.from === cbR.to ? dmyFull(cbR.to) : `${dmyFull(cbR.from)} đến ${dmyFull(cbR.to)}`))
     : (cbRng.mode === 'all' ? `Lũy kế đến ${dmyFull(today())}` : (cbRng.from === cbRng.to ? dmyFull(cbRng.to) : `${dmyFull(cbRng.from)} đến ${dmyFull(cbRng.to)}`));
-  const body = tab === 'kqkd' ? `<div class="card"><h2>${gi('table')} Báo cáo kết quả kinh doanh</h2><p class="muted" style="margin-top:-4px">Doanh thu − giá vốn = lãi gộp; lãi gộp − chi phí vận hành = lãi ròng. Giá vốn tự lấy từ kiểm kho (xuất dùng + hàng hủy đã duyệt).</p>${table(m)}
+  const body = tab === 'kqkd' ? `<div class="card"><h2>${gi('table')} Báo cáo kết quả kinh doanh</h2><p class="muted" style="margin-top:-4px">Doanh thu bán hàng − giá vốn = lãi gộp; lãi gộp + doanh thu khác − chi phí = lãi ròng. Giá vốn tự lấy từ kiểm kho (xuất dùng + hàng hủy đã duyệt).</p>${table(m)}
       <p class="muted" style="margin:10px 0 0">Mua hàng nhập kho trong kỳ: <b>${vnd(t.purchases)}</b>. Khoản này không cộng vào chi phí vì đã tính vào giá vốn khi hàng được xuất dùng.</p></div>`
     : tab === 'dongtien' ? `<div class="card"><h2>${gi('cash')} Báo cáo dòng tiền</h2><p class="muted" style="margin-top:-4px">Theo ngày thực thu, thực chi. Tách tiền mặt, ngân hàng và tài khoản chi tiêu.</p>${table(m)}
       <ul class="list" style="margin-top:12px"><li><div><b>Đã nạp vào TK chi tiêu trong kỳ</b><div class="muted">trừ ngân hàng của quán, ghi là chi phí mua hàng</div></div><b>${vnd(r.fund.nap_period)}</b></li><li><div><b>Số dư TK chi tiêu hiện tại</b></div><b>${vnd(r.fund.balance)}</b></li></ul></div>`
@@ -447,7 +448,7 @@ function paintBaoCao(el, r, cbR = null, cbLoading = false) {
         <li><div><b>Tiền ngân hàng</b><div class="muted">thu chuyển khoản − chi chuyển khoản (gồm nạp tiền chi tiêu)</div></div><b>${v(a.bank)}</b></li>
         ${a.fund != null ? `<li><div><b>Tài khoản chi tiêu</b></div><b>${v(a.fund)}</b></li>` : ''}<li><div><b>Hàng tồn kho</b><div class="muted">theo giá nhập</div></div><b>${v(a.stock)}</b></li>
         <li class="sum"><div><b>Tổng tài sản ghi nhận</b></div><b>${a.stock == null ? '<span class="muted">Chưa có</span>' : vnd(a.cash + a.bank + (a.fund || 0) + a.stock)}</b></li></ul>
-        ${r.debts ? '<p class="muted" style="margin:10px 0 0">Tiền bán hàng của Kho Tổng tính hoàn toàn là chuyển khoản, cộng vào tiền ngân hàng từ ngày bắt đầu ghi sổ của Kho (Kho Tổng chỉ cho xem tối đa 90 ngày gần nhất).</p>' : ''}</div>`;
+</div>`;
   el.innerHTML = `<div class="page-head"><div><h1>Báo cáo tài chính</h1><div class="upd">${isCbTab ? cbSub : `${dmyFull(r.from)} đến ${dmyFull(r.to)}`}</div></div><div class="row" style="flex:0 0 auto">${isCbTab ? cbPerSel : perSelect()}<button id="xl" ${!(m || cbOk) ? 'disabled' : ''}>${ic('save')} Xuất Excel</button></div></div>
     ${isCbTab && cbFl.period === 'custom' ? `<div class="cb-dates"><label>Từ <input id="ff" type="date" value="${cbRng.from}" max="${today()}"></label><label>Đến <input id="ft" type="date" value="${cbRng.to}" max="${today()}"></label></div>` : ''}
     ${!isCbTab && !r.kho_ok ? `<div class="notice bad">${ic('alert')} ${esc(r.kho_error)}. Các dòng cần kiểm kho hiện "Chưa có".</div>` : ''}

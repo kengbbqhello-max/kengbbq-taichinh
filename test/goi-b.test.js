@@ -94,7 +94,7 @@ test('Đợt 1 GET /api/report: không gọi kiemkho?days=90, truyền &branch=,
     assert.equal(rAll.status, 200);
     assert.ok(calls.some(u => u === 'http://kk/internal/summary?days=7&branch=0'), `Kỳ vọng gọi kk days=7&branch=0, thực tế: ${calls}`);
     assert.ok(!calls.some(u => u.startsWith('http://kk') && u.includes('days=90')), `Không được gọi kiemkho days=90: ${calls}`);
-    assert.ok(calls.some(u => u === 'http://kt/internal/summary?days=90'), `Vẫn gọi tongkho days=90 để tính tích lũy NH: ${calls}`);
+    assert.ok(!calls.some(u => u.startsWith('http://kt') && u.includes('days=90')), `Không cần gọi tongkho days=90: ${calls}`);
 
     // 2. Quản lý CN1: chỉ gọi kiemkho branch=1, KHÔNG gọi tongkho
     const ql1 = await s.as('ql1');
@@ -111,7 +111,7 @@ test('Đợt 1 GET /api/report: không gọi kiemkho?days=90, truyền &branch=,
     assert.equal(rKho.data.kho_ok, true);
     assert.ok(!calls.some(u => u.startsWith('http://kk')), `Xem Kho Tổng không được gọi kiemkho: ${calls}`);
     assert.equal(rKho.data.cols[0].stock, 5000000);
-    assert.equal(rKho.data.assets.bank, 4200000);
+    assert.equal(rKho.data.assets.bank, 0);
   } finally { s.close(); }
 });
 
@@ -286,14 +286,13 @@ test('Đợt 2B: Direct PG đọc Kiểm Kho & Kho Tổng khớp 1-1 (0 gọi HT
     assert.equal(cQ3.stock, 500000);
     // Kho Tổng 7 ngày: rev = 1,000,000 (quay hôm nay 00:15 VN) + 500,000 (online giao ngày -2) = 1,500,000
     // profit = (100k*2.5) + (150k*1) = 400,000 -> used = 1,500,000 - 400,000 = 1,100,000; waste = 0.5*200k = 100,000; stock = 12.5*200k = 2,500,000
-    assert.equal(cKho.rev_auto, 1500000);
     assert.equal(cKho.cogs_used, 1100000);
     assert.equal(cKho.cogs_waste, 100000);
     assert.equal(cKho.stock, 2500000);
     // Công nợ & tích lũy ngân hàng (gồm cả đơn ngày -20 = 2,000,000 từ quét 1 lần cumDays=90!)
     assert.equal(rep.debts.receivable, 400000);
     assert.equal(rep.debts.payable, 600000);
-    assert.equal(rep.assets.bank, 1500000 + 2000000, 'phải gom cả doanh thu 90 ngày (cumDays) của Kho Tổng vào tiền ngân hàng');
+    assert.equal(rep.assets.bank, 0, 'tiền ngân hàng không gồm bill Kho Tổng');
 
     // /internal/summary với directPg cũng phải 0 gọi HTTP
     const sumRes = await appDirect.handle(new Request('https://tc.test/internal/summary?days=7', { headers: { 'X-Sync-Secret': 's' } }), { db: rawDb });
@@ -377,4 +376,23 @@ test('Kế Toán (ketoan) vẫn thấy & nhập được đủ 3 chi nhánh + Kh
   } finally {
     server.closeAllConnections(); server.close(); await db.close();
   }
+});
+
+test('Nhiều nguồn thu một ngày: cùng nguồn ghi đè, khác nguồn thêm dòng; lãi gộp chỉ tính bán hàng', async () => {
+  const s = await boot(async url => ({ ok: true, json: async () => String(url).startsWith('http://kt') ? TONG_RESP : { tables: [{ title: 'Theo chi nhánh', rows: KHO_ROWS }] } }));
+  try {
+    const ql = await s.as('ql1'), post = b => ql('POST', '/api/revenue', { date: today(), cash: 0, transfer: 0, ...b });
+    assert.equal((await post({ cash: 1000000 })).status, 200);                       // mặc định Bán hàng
+    assert.equal((await post({ cash: 2000000 })).status, 200);                       // ghi đè
+    assert.equal((await post({ source: 'Cho thuê', transfer: 500000 })).status, 200);
+    assert.equal((await post({ source: 'Khác', transfer: 1 })).status, 400);         // Khác bắt buộc ghi chú
+    assert.equal((await post({ source: 'Linh tinh', transfer: 1 })).status, 400);
+    assert.equal((await ql('GET', '/api/revenue')).data.length, 2);
+    const c = (await ql('GET', '/api/report?period=7')).data.total;
+    assert.equal(c.revenue, 2500000);
+    assert.equal(c.rev_other, 500000);
+    assert.equal(c.rev_src['Cho thuê'], 500000);
+    assert.equal(c.gross, 2000000 - c.cogs);
+    assert.equal(c.net, c.gross + 500000 - c.op_total);
+  } finally { s.close(); }
 });
